@@ -11,7 +11,7 @@ jobs:
         portable: ['ON', 'OFF']
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DFX_PORTABLE=${{ matrix.portable }}
       - run: cmake --build build --config Release --parallel 4
       - run: ctest --test-dir build -C Release --output-on-failure
@@ -24,7 +24,7 @@ jobs:
   emscripten:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: mymindstorm/setup-emsdk@v16
         with:
           version: 4.0.21
