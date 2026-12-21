@@ -1,0 +1,33 @@
+name: Fixed-point simulation
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        portable: ['ON', 'OFF']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DFX_PORTABLE=${{ matrix.portable }}
+      - run: cmake --build build --config Release --parallel 4
+      - run: ctest --test-dir build -C Release --output-on-failure
+      - if: runner.os != 'Windows'
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install mpmath==1.3.0
+          .venv/bin/python fixed/generate.py --check
+          .venv/bin/python fixed/verify.py build/qjs
+  emscripten:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mymindstorm/setup-emsdk@v16
+        with:
+          version: 4.0.21
+      - run: emcmake cmake -B build -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build --parallel 4 --target fixed-api fixed-rollback
+      - run: node build/fixed-api.js && node build/fixed-rollback.js

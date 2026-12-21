@@ -137,6 +137,8 @@ qjs_sys_deps += dependency('dl', required: false)
 
 qjs_srcs = files(
   'dtoa.c',
+  'fixed/fixed.c',
+  'fixed/tables.c',
   'libregexp.c',
   'libunicode.c',
   'quickjs.c',

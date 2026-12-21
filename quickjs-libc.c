@@ -4109,6 +4109,7 @@ static void worker_func(void *opaque)
 
     /* function pointer to avoid linking the whole JS_NewContext() if
        not needed */
+    JS_SetHostAccess(rt, true);
     new_context_func = js_worker_new_context_func;
     if (!new_context_func)
         new_context_func = JS_NewContext;

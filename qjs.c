@@ -282,12 +282,16 @@ static const JSCFunctionListEntry global_obj[] = {
 };
 
 /* also used to initialize the worker context */
+static bool allow_host;
 static JSContext *JS_NewCustomContext(JSRuntime *rt)
 {
     JSContext *ctx;
+    JS_SetHostAccess(rt, allow_host);
     ctx = JS_NewContext(rt);
     if (!ctx)
         return NULL;
+    if (!allow_host)
+        return ctx;
     /* system modules */
     js_init_module_std(ctx, "qjs:std");
     js_init_module_os(ctx, "qjs:os");
@@ -445,6 +449,7 @@ void help(int exit_status)
            "-C  --script       load as JS classic script (default=autodetect)\n"
            "-m  --module       load as ES module (default=autodetect)\n"
            "-I  --include file include an additional file\n"
+           "    --allow-host   enable OS modules, real time and filesystem imports\n"
            "    --std          make 'std', 'os' and 'bjson' available to script\n"
            "-T  --trace        trace memory allocation\n"
            "-d  --dump         dump the memory usage stats\n"
@@ -529,6 +534,7 @@ int main(int argc, char **argv)
                 if (!optarg && *arg)
                     optarg = arg;
             }
+            if (!strcmp(longopt, "allow-host")) { allow_host = true; continue; }
             if (opt == 'h' || opt == '?' || !strcmp(longopt, "help")) {
                 help(0);
             }
@@ -681,6 +687,7 @@ start:
         JS_SetMaxStackSize(rt, (size_t)stack_size);
     if (dump_flags != 0)
         JS_SetDumpFlags(rt, dump_flags);
+    JS_SetHostAccess(rt, allow_host);
     js_std_set_worker_new_context_func(JS_NewCustomContext);
     js_std_init_handlers(rt);
     ctx = JS_NewCustomContext(rt);
@@ -690,14 +697,16 @@ start:
     }
 
     /* loader for ES6 modules */
-    JS_SetModuleLoaderFunc2(rt, NULL, js_module_loader, js_module_check_attributes, NULL);
-    JS_SetDynamicImportFunc(rt, js_dynamic_import, NULL);
+    if (allow_host) {
+        JS_SetModuleLoaderFunc2(rt, NULL, js_module_loader, js_module_check_attributes, NULL);
+        JS_SetDynamicImportFunc(rt, js_dynamic_import, NULL);
+    }
 
     /* exit on unhandled promise rejections */
     JS_SetHostPromiseRejectionTracker(rt, js_std_promise_rejection_tracker, NULL);
 
     if (!empty_run) {
-        js_std_add_helpers(ctx, argc - optind, argv + optind);
+        js_std_add_helpers(ctx, allow_host ? argc - optind : -1, argv + optind);
 
         /* make 'std' and 'os' visible to non module code */
         if (load_std) {
@@ -761,6 +770,10 @@ start:
             }
         }
         if (interactive) {
+            if (!allow_host) {
+                fprintf(stderr, "qjs: the interactive shell requires --allow-host\n");
+                goto fail;
+            }
             JS_SetHostPromiseRejectionTracker(rt, NULL, NULL);
             js_std_eval_binary(ctx, qjsc_repl, qjsc_repl_size, 0);
         }

@@ -32,7 +32,11 @@ let source = "#if defined(QJS_BUILD_LIBC) && defined(__linux__) && !defined(_GNU
            + libregexp_h
            + libunicode_table_h
            + quickjs_h
+           + loadFile("fixed/constants.h").replace("#pragma once", "")
+           + loadFile("fixed/fixed.h")
            + quickjs_c
+           + loadFile("fixed/fixed.c")
+           + loadFile("fixed/tables.c")
            + dtoa_c
            + libregexp_c
            + libunicode_c
@@ -50,4 +54,4 @@ source = source.replace(/#include "builtin-iterator-zip.h"/g,
 source = source.replace(/#include "builtin-iterator-zip-keyed.h"/g,
                         gen_builtin_iterator_zip_keyed_h)
 source = source.replace(/#include "[^"]+"/g, "")
-writeFile(execArgv[2] ?? "quickjs-amalgam.c", source)
+writeFile(scriptArgs[1] ?? "quickjs-amalgam.c", source)

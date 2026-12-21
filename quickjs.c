@@ -45,6 +45,8 @@
 #include "cutils.h"
 #include "list.h"
 #include "quickjs.h"
+#include "fixed/fixed.h"
+#include "fixed/constants.h"
 #include "libregexp.h"
 #include "dtoa.h"
 
@@ -331,6 +333,8 @@ typedef struct JSClass {
 } JSClass;
 
 struct JSRuntime {
+    bool allow_host;
+    int64_t simulation_ns;
     JSMallocFunctions mf;
     JSMallocState malloc_state;
     JSArenaState arena_state;
@@ -1656,7 +1660,7 @@ static JSValue js_uint32(uint32_t v)
     if (v <= INT32_MAX)
         return js_int32(v);
     else
-        return js_float64(v);
+        return JS_NewFixed(NULL, (int64_t)v * UNIT);
 }
 
 static JSValue js_int64(int64_t v)
@@ -1664,7 +1668,7 @@ static JSValue js_int64(int64_t v)
     if (v >= INT32_MIN && v <= INT32_MAX)
         return js_int32(v);
     else
-        return js_float64(v);
+        return JS_NewInt64(NULL, v);
 }
 
 static JSValue js_number(double d)
@@ -1675,18 +1679,6 @@ static JSValue js_number(double d)
         return js_float64(d);
 }
 
-// true if |v| is a number, stored in |*pd| as a double
-static inline bool js_arith_to_float64(JSValue v, double *pd)
-{
-    uint32_t tag = JS_VALUE_GET_TAG(v);
-    if (JS_TAG_IS_FLOAT64(tag))
-        *pd = JS_VALUE_GET_FLOAT64(v);
-    else if (tag == JS_TAG_INT)
-        *pd = JS_VALUE_GET_INT(v);
-    else
-        return false;
-    return true;
-}
 
 static JSValue __JS_NewShortBigInt(JSContext *ctx, int32_t d)
 {
@@ -3058,13 +3050,7 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
     ctx->error_prepare_stack = JS_UNDEFINED;
     ctx->error_stack_trace_limit = js_int32(10);
     init_list_head(&ctx->loaded_modules);
-    if (js_random_bytes(rt, &ctx->random_state, sizeof(ctx->random_state))) {
-        JS_FreeContext(ctx);
-        return NULL;
-    }
-    // the state must be non zero
-    if (ctx->random_state == 0)
-        ctx->random_state = 1;
+    ctx->random_state = 1;
 
     if (JS_AddIntrinsicBasicObjects(ctx)) {
         JS_FreeContext(ctx);
@@ -3089,7 +3075,7 @@ JSContext *JS_NewContext(JSRuntime *rt)
         JS_AddIntrinsicMapSet(ctx) ||
         JS_AddIntrinsicTypedArrays(ctx) ||
         JS_AddIntrinsicPromise(ctx) ||
-        JS_AddIntrinsicWeakRef(ctx) ||
+        (rt->allow_host && JS_AddIntrinsicWeakRef(ctx)) ||
         JS_AddIntrinsicAToB(ctx) ||
         JS_AddPerformance(ctx)) {
         JS_FreeContext(ctx);
@@ -10425,15 +10411,15 @@ static bool js_get_fast_array_element(JSContext *ctx, JSObject *p,
         return true;
     case JS_CLASS_FLOAT16_ARRAY:
         if (unlikely(idx >= p->u.array.count)) return false;
-        *pval = js_float64(fromfp16(p->u.array.u.fp16_ptr[idx]));
+        *pval = fx_decode(p->u.array.u.fp16_ptr[idx], 5, 10);
         return true;
     case JS_CLASS_FLOAT32_ARRAY:
         if (unlikely(idx >= p->u.array.count)) return false;
-        *pval = js_float64(p->u.array.u.float_ptr[idx]);
+        *pval = fx_decode(p->u.array.u.uint32_ptr[idx], 8, 23);
         return true;
     case JS_CLASS_FLOAT64_ARRAY:
         if (unlikely(idx >= p->u.array.count)) return false;
-        *pval = js_float64(p->u.array.u.double_ptr[idx]);
+        *pval = fx_decode(p->u.array.u.uint64_ptr[idx], 11, 52);
         return true;
     default:
         return false;
@@ -11241,7 +11227,7 @@ int JS_SetPropertyValue(JSContext *ctx, JSValueConst this_obj,
                JS_VALUE_GET_TAG(prop) == JS_TAG_INT)) {
         JSObject *p;
         uint32_t idx;
-        double d;
+
         int32_t v;
 
         /* fast path for array access */
@@ -11329,25 +11315,10 @@ int JS_SetPropertyValue(JSContext *ctx, JSValueConst this_obj,
             }
             break;
         case JS_CLASS_FLOAT16_ARRAY:
-            if (JS_ToFloat64Free(ctx, &d, val))
-                goto ta_cvt_fail;
-            if (typed_array_is_immutable(p))
-                goto ta_immutable;
-            if (unlikely(idx >= (uint32_t)p->u.array.count))
-                goto ta_out_of_bound;
-            p->u.array.u.fp16_ptr[idx] = tofp16(d);
-            break;
         case JS_CLASS_FLOAT32_ARRAY:
-            if (JS_ToFloat64Free(ctx, &d, val))
-                goto ta_cvt_fail;
-            if (typed_array_is_immutable(p))
-                goto ta_immutable;
-            if (unlikely(idx >= (uint32_t)p->u.array.count))
-                goto ta_out_of_bound;
-            p->u.array.u.float_ptr[idx] = d;
-            break;
         case JS_CLASS_FLOAT64_ARRAY:
-            if (JS_ToFloat64Free(ctx, &d, val)) {
+            val = JS_ToNumberFree(ctx, val);
+            if (JS_IsException(val)) {
             ta_cvt_fail:
                 if (flags & JS_PROP_REFLECT_DEFINE_PROPERTY) {
                     JS_FreeValue(ctx, JS_GetException(ctx));
@@ -11366,7 +11337,12 @@ int JS_SetPropertyValue(JSContext *ctx, JSValueConst this_obj,
                         return JS_ThrowTypeErrorOrFalse(ctx, flags, "out-of-bounds numeric index");
                 return true; // per spec: no OOB exception
             }
-            p->u.array.u.double_ptr[idx] = d;
+            if (p->class_id == JS_CLASS_FLOAT16_ARRAY)
+                p->u.array.u.fp16_ptr[idx] = fx_encode(val, 5, 10);
+            else if (p->class_id == JS_CLASS_FLOAT32_ARRAY)
+                p->u.array.u.uint32_ptr[idx] = fx_encode(val, 8, 23);
+            else
+                p->u.array.u.uint64_ptr[idx] = fx_encode(val, 11, 52);
             break;
         default:
             goto slow_path;
@@ -12714,8 +12690,7 @@ static int JS_ToBoolFree(JSContext *ctx, JSValue val)
         break;
     default:
         if (JS_TAG_IS_FLOAT64(tag)) {
-            double d = JS_VALUE_GET_FLOAT64(val);
-            return !isnan(d) && d != 0;
+            return fx_inf(val) || fx_raw(val) != 0;
         } else {
             JS_FreeValue(ctx, val);
             return true;
@@ -13729,108 +13704,6 @@ static double js_bigint_to_float64(JSContext *ctx, const JSBigInt *a)
                              mant);
 }
 
-/* return (1, NULL) if not an integer, (2, NULL) if NaN or Infinity,
-   (0, n) if an integer, (0, NULL) in case of memory error */
-static JSBigInt *js_bigint_from_float64(JSContext *ctx, int *pres, double a1)
-{
-    uint64_t a = float64_as_uint64(a1);
-    int sgn, e, shift;
-    uint64_t mant;
-    JSBigIntBuf buf;
-    JSBigInt *r;
-
-    sgn = a >> 63;
-    e = (a >> 52) & ((1 << 11) - 1);
-    mant = a & (((uint64_t)1 << 52) - 1);
-    if (e == 2047) {
-        /* NaN, Infinity */
-        *pres = 2;
-        return NULL;
-    }
-    if (e == 0 && mant == 0) {
-        /* zero */
-        *pres = 0;
-        return js_bigint_new_si(ctx, 0);
-    }
-    e -= 1023;
-    /* 0 < a < 1 : not an integer */
-    if (e < 0)
-        goto not_an_integer;
-    mant |= (uint64_t)1 << 52;
-    if (e < 52) {
-        shift = 52 - e;
-        /* check that there is no fractional part */
-        if (mant & (((uint64_t)1 << shift) - 1)) {
-        not_an_integer:
-            *pres = 1;
-            return NULL;
-        }
-        mant >>= shift;
-        e = 0;
-    } else {
-        e -= 52;
-    }
-    if (sgn)
-        mant = -mant;
-    /* the integer is mant*2^e */
-    r = js_bigint_set_si64(&buf, (int64_t)mant);
-    *pres = 0;
-    return js_bigint_shl(ctx, r, e);
-}
-
-/* return -1, 0, 1 or (2) (unordered) */
-static int js_bigint_float64_cmp(JSContext *ctx, const JSBigInt *a,
-                                 double b)
-{
-    int b_sign, a_sign, e, f;
-    uint64_t mant, b1, a_mant;
-
-    b1 = float64_as_uint64(b);
-    b_sign = b1 >> 63;
-    e = (b1 >> 52) & ((1 << 11) - 1);
-    mant = b1 & (((uint64_t)1 << 52) - 1);
-    a_sign = js_bigint_sign(a);
-    if (e == 2047) {
-        if (mant != 0) {
-            /* NaN */
-            return 2;
-        } else {
-            /* +/- infinity */
-            return 2 * b_sign - 1;
-        }
-    } else if (e == 0 && mant == 0) {
-        /* b = +/-0 */
-        if (a->len == 1 && a->tab[0] == 0)
-            return 0;
-        else
-            return 1 - 2 * a_sign;
-    } else if (a->len == 1 && a->tab[0] == 0) {
-        /* a = 0, b != 0 */
-        return 2 * b_sign - 1;
-    } else if (a_sign != b_sign) {
-        return 1 - 2 * a_sign;
-    } else {
-        e -= 1023;
-        /* Note: handling denormals is not necessary because we
-           compare to integers hence f >= 0 */
-        /* compute f so that 2^f <= abs(a) < 2^(f+1) */
-        a_mant = js_bigint_get_mant_exp(ctx, &f, a);
-        if (f != e) {
-            if (f < e)
-                return -1;
-            else
-                return 1;
-        } else {
-            mant = (mant | ((uint64_t)1 << 52)) << 11; /* align to a_mant */
-            if (a_mant < mant)
-                return 2 * a_sign - 1;
-            else if (a_mant > mant)
-                return 1 - 2 * a_sign;
-            else
-                return 0;
-        }
-    }
-}
 
 /* return -1, 0 or 1 */
 static int js_bigint_cmp(JSContext *ctx, const JSBigInt *a,
@@ -13862,6 +13735,18 @@ static int js_bigint_cmp(JSContext *ctx, const JSBigInt *a,
         }
     }
     return res;
+}
+
+static int js_bigint_fixed_cmp(JSContext *ctx, const JSBigInt *a, JSValue b)
+{
+    JSBigIntBuf buf;
+    if (JS_VALUE_IS_NAN(b))
+        return 2;
+    if (fx_inf(b))
+        return fx_negative(b) ? 1 : -1;
+    int64_t x = fx_raw(b);
+    int cmp = js_bigint_cmp(ctx, a, js_bigint_set_si64(&buf, x / UNIT));
+    return cmp ? cmp : (x % UNIT < 0) - (x % UNIT > 0);
 }
 
 /* contains 10^i */
@@ -14175,7 +14060,7 @@ static JSValue JS_CompactBigInt(JSContext *ctx, JSBigInt *p)
 
 /* return an exception in case of memory error. Return JS_NAN if
    invalid syntax */
-/* XXX: directly use js_atod() */
+/* Scan JavaScript syntax before fixed-point or BigInt conversion. */
 static JSValue js_atof(JSContext *ctx, const char *str, const char **pp,
                        int radix, int flags)
 {
@@ -14187,7 +14072,7 @@ static JSValue js_atof(JSContext *ctx, const char *str, const char **pp,
     int i, j, len;
     bool buf_allocated = false;
     JSValue val;
-    JSATODTempMem atod_mem;
+
 
     /* optional separator between digits */
     sep = (flags & ATOD_ACCEPT_UNDERSCORES) ? '_' : 256;
@@ -14318,11 +14203,7 @@ static JSValue js_atof(JSContext *ctx, const char *str, const char **pp,
     switch(atod_type) {
     case ATOD_TYPE_FLOAT64:
         {
-            double d;
-            d = js_atod(buf, NULL, radix, is_float ? 0 : JS_ATOD_INT_ONLY,
-                        &atod_mem);
-            /* return int or float64 */
-            val = js_number(d);
+            val = fx_parse(buf, radix);
         }
         break;
     case ATOD_TYPE_BIG_INT:
@@ -14519,16 +14400,7 @@ static __maybe_unused JSValue JS_ToIntegerFree(JSContext *ctx, JSValue val)
         ret = js_int32(JS_VALUE_GET_INT(val));
         break;
     case JS_TAG_FLOAT64:
-        {
-            double d = JS_VALUE_GET_FLOAT64(val);
-            if (isnan(d)) {
-                ret = js_int32(0);
-            } else {
-                /* convert -0 to +0 */
-                d = trunc(d) + 0.0;
-                ret = js_number(d);
-            }
-        }
+        ret = fx_inf(val) ? val : js_int64(fx_raw(val) / UNIT);
         break;
     default:
         val = JS_ToNumberFree(ctx, val);
@@ -14559,17 +14431,13 @@ static int JS_ToInt32SatFree(JSContext *ctx, int *pres, JSValue val)
         return -1;
     case JS_TAG_FLOAT64:
         {
-            double d = JS_VALUE_GET_FLOAT64(val);
-            if (isnan(d)) {
-                ret = 0;
-            } else {
-                if (d < INT32_MIN)
-                    ret = INT32_MIN;
-                else if (d > INT32_MAX)
-                    ret = INT32_MAX;
-                else
-                    ret = (int)d;
-            }
+            int64_t n = fx_raw(val) / UNIT;
+            if (JS_VALUE_GET_TAG(val) == JS_TAG_NEG_INF || n < INT32_MIN)
+                ret = INT32_MIN;
+            else if (JS_VALUE_GET_TAG(val) == JS_TAG_POS_INF || n > INT32_MAX)
+                ret = INT32_MAX;
+            else
+                ret = (int)n;
         }
         break;
     default:
@@ -14623,19 +14491,7 @@ static int JS_ToInt64SatFree(JSContext *ctx, int64_t *pres, JSValue val)
         *pres = 0;
         return -1;
     case JS_TAG_FLOAT64:
-        {
-            double d = JS_VALUE_GET_FLOAT64(val);
-            if (isnan(d)) {
-                *pres = 0;
-            } else {
-                if (d < INT64_MIN)
-                    *pres = INT64_MIN;
-                else if (d >= 0x1p63)
-                    *pres = INT64_MAX;
-                else
-                    *pres = (int64_t)d;
-            }
-        }
+        *pres = fx_inf(val) ? (fx_negative(val) ? INT64_MIN : INT64_MAX) : fx_raw(val) / UNIT;
         return 0;
     default:
         val = JS_ToNumberFree(ctx, val);
@@ -14684,30 +14540,7 @@ static int JS_ToInt64Free(JSContext *ctx, int64_t *pres, JSValue val)
         ret = JS_VALUE_GET_INT(val);
         break;
     case JS_TAG_FLOAT64:
-        {
-            JSFloat64Union u;
-            double d;
-            int e;
-            d = JS_VALUE_GET_FLOAT64(val);
-            u.d = d;
-            /* we avoid doing fmod(x, 2^64) */
-            e = (u.u64 >> 52) & 0x7ff;
-            if (likely(e <= (1023 + 62))) {
-                /* fast case */
-                ret = (int64_t)d;
-            } else if (e <= (1023 + 62 + 53)) {
-                uint64_t v;
-                /* remainder modulo 2^64 */
-                v = (u.u64 & (((uint64_t)1 << 52) - 1)) | ((uint64_t)1 << 52);
-                ret = v << ((e - 1023) - 52);
-                /* take the sign into account */
-                if (u.u64 >> 63)
-                    if (ret != INT64_MIN)
-                        ret = -ret;
-            } else {
-                ret = 0; /* also handles NaN and +inf */
-            }
-        }
+        ret = fx_raw(val) / UNIT;
         break;
     default:
         val = JS_ToNumberFree(ctx, val);
@@ -14750,31 +14583,7 @@ static int JS_ToInt32Free(JSContext *ctx, int32_t *pres, JSValue val)
         ret = JS_VALUE_GET_INT(val);
         break;
     case JS_TAG_FLOAT64:
-        {
-            JSFloat64Union u;
-            double d;
-            int e;
-            d = JS_VALUE_GET_FLOAT64(val);
-            u.d = d;
-            /* we avoid doing fmod(x, 2^32) */
-            e = (u.u64 >> 52) & 0x7ff;
-            if (likely(e <= (1023 + 30))) {
-                /* fast case */
-                ret = (int32_t)d;
-            } else if (e <= (1023 + 30 + 53)) {
-                uint64_t v;
-                /* remainder modulo 2^32 */
-                v = (u.u64 & (((uint64_t)1 << 52) - 1)) | ((uint64_t)1 << 52);
-                v = v << ((e - 1023) - 52 + 32);
-                ret = v >> 32;
-                /* take the sign into account */
-                if (u.u64 >> 63)
-                    if (ret != INT32_MIN)
-                        ret = -ret;
-            } else {
-                ret = 0; /* also handles NaN and +inf */
-            }
-        }
+        ret = (int32_t)(fx_raw(val) / UNIT);
         break;
     default:
         val = JS_ToNumberFree(ctx, val);
@@ -14815,17 +14624,13 @@ static int JS_ToUint8ClampFree(JSContext *ctx, int32_t *pres, JSValue val)
         break;
     case JS_TAG_FLOAT64:
         {
-            double d = JS_VALUE_GET_FLOAT64(val);
-            if (isnan(d)) {
+            int64_t n = fx_raw(val);
+            if (JS_VALUE_GET_TAG(val) == JS_TAG_POS_INF || n >= 255 * UNIT)
+                res = 255;
+            else if (n <= 0)
                 res = 0;
-            } else {
-                if (d < 0)
-                    res = 0;
-                else if (d > 255)
-                    res = 255;
-                else
-                    res = lrint(d);
-            }
+            else
+                res = (n + UNIT/2 - 1 + ((n / UNIT) & 1)) / UNIT;
         }
         break;
     default:
@@ -14860,13 +14665,10 @@ static __exception int JS_ToArrayLengthFree(JSContext *ctx, uint32_t *plen,
         break;
     default:
         if (JS_TAG_IS_FLOAT64(tag)) {
-            double d;
-            d = JS_VALUE_GET_FLOAT64(val);
-            if (!(d >= 0 && d <= UINT32_MAX))
+            int64_t x = fx_raw(val);
+            if (x < 0 || x > UINT32_MAX * UNIT || x % UNIT || fx_inf(val) || JS_VALUE_IS_NAN(val))
                 goto fail;
-            len = (uint32_t)d;
-            if (len != d)
-                goto fail;
+            len = (uint32_t)(x / UNIT);
         } else {
             uint32_t len1;
 
@@ -14902,13 +14704,9 @@ static __exception int JS_ToArrayLengthFree(JSContext *ctx, uint32_t *plen,
     return 0;
 }
 
-#define MAX_SAFE_INTEGER (((int64_t)1 << 53) - 1)
+#define MAX_SAFE_INTEGER (((int64_t)1 << 47) - 1)
 
-static bool is_safe_integer(double d)
-{
-    return isfinite(d) && floor(d) == d &&
-        fabs(d) <= (double)MAX_SAFE_INTEGER;
-}
+
 
 int JS_ToIndex(JSContext *ctx, uint64_t *plen, JSValueConst val)
 {
@@ -14937,12 +14735,8 @@ static __exception int JS_ToLengthFree(JSContext *ctx, int64_t *plen,
 /* Note: can return an exception */
 static int JS_NumberIsInteger(JSContext *ctx, JSValueConst val)
 {
-    double d;
-    if (!JS_IsNumber(val))
-        return false;
-    if (unlikely(JS_ToFloat64(ctx, &d, val)))
-        return -1;
-    return isfinite(d) && floor(d) == d;
+    return JS_IsNumber(val) && !fx_inf(val) && !JS_VALUE_IS_NAN(val) &&
+           fx_raw(val) % UNIT == 0;
 }
 
 static bool JS_NumberIsNegativeOrMinusZero(JSContext *ctx, JSValueConst val)
@@ -14959,9 +14753,7 @@ static bool JS_NumberIsNegativeOrMinusZero(JSContext *ctx, JSValueConst val)
         }
     case JS_TAG_FLOAT64:
         {
-            JSFloat64Union u;
-            u.d = JS_VALUE_GET_FLOAT64(val);
-            return (u.u64 >> 63);
+            return fx_negative(val);
         }
     case JS_TAG_SHORT_BIG_INT:
         return (JS_VALUE_GET_SHORT_BIG_INT(val) < 0);
@@ -14978,33 +14770,6 @@ static bool JS_NumberIsNegativeOrMinusZero(JSContext *ctx, JSValueConst val)
 static JSValue js_bigint_to_string(JSContext *ctx, JSValueConst val)
 {
     return js_bigint_to_string1(ctx, val, 10);
-}
-
-/*---- floating point number to string conversions ----*/
-
-static JSValue js_dtoa2(JSContext *ctx,
-                        double d, int radix, int n_digits, int flags)
-{
-    char static_buf[128], *buf, *tmp_buf;
-    int len, len_max;
-    JSValue res;
-    JSDTOATempMem dtoa_mem;
-    len_max = js_dtoa_max_len(d, radix, n_digits, flags);
-
-    /* longer buffer may be used if radix != 10 */
-    if (len_max > sizeof(static_buf) - 1) {
-        tmp_buf = js_malloc(ctx, len_max + 1);
-        if (!tmp_buf)
-            return JS_EXCEPTION;
-        buf = tmp_buf;
-    } else {
-        tmp_buf = NULL;
-        buf = static_buf;
-    }
-    len = js_dtoa(buf, d, radix, n_digits, flags, &dtoa_mem);
-    res = js_new_string8_len(ctx, buf, len);
-    js_free(ctx, tmp_buf);
-    return res;
 }
 
 static JSValue JS_ToStringInternal(JSContext *ctx, JSValueConst val,
@@ -15054,8 +14819,11 @@ static JSValue JS_ToStringInternal(JSContext *ctx, JSValueConst val,
             return JS_ThrowTypeError(ctx, "cannot convert symbol to string");
         }
     case JS_TAG_FLOAT64:
-        return js_dtoa2(ctx, JS_VALUE_GET_FLOAT64(val), 10, 0,
-                        JS_DTOA_FORMAT_FREE);
+        {
+            char buf[48];
+            fx_print(buf, val);
+            return js_new_string8(ctx, buf);
+        }
     case JS_TAG_SHORT_BIG_INT:
     case JS_TAG_BIG_INT:
         return js_bigint_to_string(ctx, val);
@@ -15445,19 +15213,16 @@ static int js_is_array(JSContext *ctx, JSValueConst val)
     }
 }
 
-static double js_math_pow(double a, double b)
+static JSValue fixed_binary(int op, JSValue a, JSValue b)
 {
-    double d;
-
-    if (unlikely(!isfinite(b)) && fabs(a) == 1) {
-        /* not compatible with IEEE 754 */
-        d = NAN;
-    } else {
-        JS_X87_FPCW_SAVE_AND_ADJUST(fpcw);
-        d = pow(a, b);
-        JS_X87_FPCW_RESTORE(fpcw);
+    switch (op) {
+    case OP_sub: return fx_add(a, b, true);
+    case OP_mul: return fx_mul(a, b);
+    case OP_div: return fx_div(a, b);
+    case OP_mod: return fx_mod(a, b);
+    case OP_pow: return fx_pow(a, b);
+    default: abort();
     }
-    return d;
 }
 
 JSValue JS_NewBigInt64(JSContext *ctx, int64_t v)
@@ -15714,25 +15479,11 @@ static no_inline __exception int js_unary_arith_slow(JSContext *ctx,
         break;
     default:
     handle_float64:
-        {
-            double d;
-            d = JS_VALUE_GET_FLOAT64(op1);
-            switch(op) {
-            case OP_inc:
-            case OP_dec:
-                v = 2 * (op - OP_dec) - 1;
-                d += v;
-                break;
-            case OP_plus:
-                break;
-            case OP_neg:
-                d = -d;
-                break;
-            default:
-                abort();
-            }
-            sp[-1] = js_float64(d);
-        }
+        if (op == OP_inc || op == OP_dec)
+            op1 = fx_add(op1, js_int32(1), op == OP_dec);
+        else if (op == OP_neg)
+            op1 = fx_neg(op1);
+        sp[-1] = op1;
         break;
     }
     return 0;
@@ -15792,18 +15543,13 @@ static no_inline __exception int js_binary_arith_slow(JSContext *ctx, JSValue *s
 {
     JSValue op1, op2;
     uint32_t tag1, tag2;
-    double d1, d2;
+
 
     op1 = sp[-2];
     op2 = sp[-1];
     tag1 = JS_VALUE_GET_NORM_TAG(op1);
     tag2 = JS_VALUE_GET_NORM_TAG(op2);
-    /* fast path for float operations */
-    if (tag1 == JS_TAG_FLOAT64 && tag2 == JS_TAG_FLOAT64) {
-        d1 = JS_VALUE_GET_FLOAT64(op1);
-        d2 = JS_VALUE_GET_FLOAT64(op2);
-        goto handle_float64;
-    }
+
     /* fast path for short big int operations */
     if (tag1 == JS_TAG_SHORT_BIG_INT && tag2 == JS_TAG_SHORT_BIG_INT) {
         js_slimb_t v1, v2;
@@ -15861,46 +15607,8 @@ static no_inline __exception int js_binary_arith_slow(JSContext *ctx, JSValue *s
     tag1 = JS_VALUE_GET_NORM_TAG(op1);
     tag2 = JS_VALUE_GET_NORM_TAG(op2);
 
-    if (tag1 == JS_TAG_INT && tag2 == JS_TAG_INT) {
-        int32_t v1, v2;
-        int64_t v;
-        v1 = JS_VALUE_GET_INT(op1);
-        v2 = JS_VALUE_GET_INT(op2);
-        switch(op) {
-        case OP_sub:
-            v = (int64_t)v1 - (int64_t)v2;
-            break;
-        case OP_mul:
-            v = (int64_t)v1 * (int64_t)v2;
-            if (v == 0 && (v1 | v2) < 0) {
-                sp[-2] = js_float64(-0.0);
-                return 0;
-            }
-            break;
-        case OP_div:
-            {
-                JS_X87_FPCW_SAVE_AND_ADJUST(fpcw);
-                sp[-2] = js_number((double)v1 / (double)v2);
-                JS_X87_FPCW_RESTORE(fpcw);
-            }
-            return 0;
-        case OP_mod:
-            if (v1 < 0 || v2 <= 0) {
-                JS_X87_FPCW_SAVE_AND_ADJUST(fpcw);
-                sp[-2] = js_number(fmod(v1, v2));
-                JS_X87_FPCW_RESTORE(fpcw);
-                return 0;
-            } else {
-                v = (int64_t)v1 % (int64_t)v2;
-            }
-            break;
-        case OP_pow:
-            sp[-2] = js_number(js_math_pow(v1, v2));
-            return 0;
-        default:
-            abort();
-        }
-        sp[-2] = js_int64(v);
+    if (JS_IsNumber(op1) && JS_IsNumber(op2)) {
+        sp[-2] = fixed_binary(op, op1, op2);
     } else if ((tag1 == JS_TAG_SHORT_BIG_INT || tag1 == JS_TAG_BIG_INT) &&
                (tag2 == JS_TAG_SHORT_BIG_INT || tag2 == JS_TAG_BIG_INT)) {
         JSBigInt *p1, *p2, *r;
@@ -15943,37 +15651,10 @@ static no_inline __exception int js_binary_arith_slow(JSContext *ctx, JSValue *s
             goto exception;
         sp[-2] = JS_CompactBigInt(ctx, r);
     } else {
-        double dr;
-        /* float64 result */
-        if (JS_ToFloat64Free(ctx, &d1, op1)) {
-            JS_FreeValue(ctx, op2);
-            goto exception;
-        }
-        if (JS_ToFloat64Free(ctx, &d2, op2))
-            goto exception;
-    handle_float64:
-        JS_X87_FPCW_SAVE_AND_ADJUST(fpcw);
-        switch(op) {
-        case OP_sub:
-            dr = d1 - d2;
-            break;
-        case OP_mul:
-            dr = d1 * d2;
-            break;
-        case OP_div:
-            dr = d1 / d2;
-            break;
-        case OP_mod:
-            dr = fmod(d1, d2);
-            break;
-        case OP_pow:
-            dr = js_math_pow(d1, d2);
-            break;
-        default:
-            abort();
-        }
-        JS_X87_FPCW_RESTORE(fpcw);
-        sp[-2] = js_float64(dr);
+        JS_FreeValue(ctx, op1);
+        JS_FreeValue(ctx, op2);
+        JS_ThrowTypeError(ctx, "cannot mix BigInt and Number");
+        goto exception;
     }
     return 0;
  exception:
@@ -15992,14 +15673,7 @@ static no_inline __exception int js_add_slow(JSContext *ctx, JSValue *sp)
 
     tag1 = JS_VALUE_GET_NORM_TAG(op1);
     tag2 = JS_VALUE_GET_NORM_TAG(op2);
-    /* fast path for float64 */
-    if (tag1 == JS_TAG_FLOAT64 && tag2 == JS_TAG_FLOAT64) {
-        double d1, d2;
-        d1 = JS_VALUE_GET_FLOAT64(op1);
-        d2 = JS_VALUE_GET_FLOAT64(op2);
-        sp[-2] = js_float64(d1 + d2);
-        return 0;
-    }
+
     /* fast path for short bigint */
     if (tag1 == JS_TAG_SHORT_BIG_INT && tag2 == JS_TAG_SHORT_BIG_INT) {
         js_slimb_t v1, v2;
@@ -16081,17 +15755,13 @@ static no_inline __exception int js_add_slow(JSContext *ctx, JSValue *sp)
             goto exception;
         sp[-2] = JS_CompactBigInt(ctx, r);
     } else {
-        double d1, d2;
-        /* float64 result */
-        if (JS_ToFloat64Free(ctx, &d1, op1)) {
+        if (!JS_IsNumber(op1) || !JS_IsNumber(op2)) {
+            JS_FreeValue(ctx, op1);
             JS_FreeValue(ctx, op2);
+            JS_ThrowTypeError(ctx, "cannot mix BigInt and Number");
             goto exception;
         }
-        if (JS_ToFloat64Free(ctx, &d2, op2))
-            goto exception;
-        JS_X87_FPCW_SAVE_AND_ADJUST(fpcw);
-        sp[-2] = js_float64(d1 + d2);
-        JS_X87_FPCW_RESTORE(fpcw);
+        sp[-2] = fx_add(op1, op2, false);
     }
     return 0;
  exception:
@@ -16312,13 +15982,13 @@ static int js_compare_bigint(JSContext *ctx, OPCodeEnum op,
     } else {
         if (tag1 == JS_TAG_FLOAT64) {
             p2 = JS_ToBigIntBuf(ctx, &buf2, op2);
-            val = js_bigint_float64_cmp(ctx, p2, JS_VALUE_GET_FLOAT64(op1));
+            val = js_bigint_fixed_cmp(ctx, p2, op1);
             if (val == 2)
                 goto unordered;
             val = -val;
         } else if (tag2 == JS_TAG_FLOAT64) {
             p1 = JS_ToBigIntBuf(ctx, &buf1, op1);
-            val = js_bigint_float64_cmp(ctx, p1, JS_VALUE_GET_FLOAT64(op2));
+            val = js_bigint_fixed_cmp(ctx, p1, op2);
             if (val == 2) {
             unordered:
                 JS_FreeValue(ctx, op1);
@@ -16451,35 +16121,11 @@ static no_inline int js_relational_slow(JSContext *ctx, JSValue *sp,
             tag2 == JS_TAG_BIG_INT || tag2 == JS_TAG_SHORT_BIG_INT) {
             res = js_compare_bigint(ctx, op, op1, op2);
         } else {
-            double d1, d2;
-
+            int cmp;
         float64_compare:
-            /* can use floating point comparison */
-            if (tag1 == JS_TAG_FLOAT64) {
-                d1 = JS_VALUE_GET_FLOAT64(op1);
-            } else {
-                d1 = JS_VALUE_GET_INT(op1);
-            }
-            if (tag2 == JS_TAG_FLOAT64) {
-                d2 = JS_VALUE_GET_FLOAT64(op2);
-            } else {
-                d2 = JS_VALUE_GET_INT(op2);
-            }
-            switch(op) {
-            case OP_lt:
-                res = (d1 < d2); /* if NaN return false */
-                break;
-            case OP_lte:
-                res = (d1 <= d2); /* if NaN return false */
-                break;
-            case OP_gt:
-                res = (d1 > d2); /* if NaN return false */
-                break;
-            default:
-            case OP_gte:
-                res = (d1 >= d2); /* if NaN return false */
-                break;
-            }
+            cmp = fx_compare(op1, op2);
+            res = cmp != 2 && (op == OP_lt ? cmp < 0 : op == OP_lte ? cmp <= 0 :
+                               op == OP_gt ? cmp > 0 : cmp >= 0);
         }
     }
  done:
@@ -16517,18 +16163,7 @@ static no_inline __exception int js_eq_slow(JSContext *ctx, JSValue *sp,
                     (tag2 == JS_TAG_INT || tag2 == JS_TAG_FLOAT64)) ||
                    (tag2 == JS_TAG_FLOAT64 &&
                     (tag1 == JS_TAG_INT || tag1 == JS_TAG_FLOAT64))) {
-            double d1, d2;
-            if (tag1 == JS_TAG_FLOAT64) {
-                d1 = JS_VALUE_GET_FLOAT64(op1);
-            } else {
-                d1 = JS_VALUE_GET_INT(op1);
-            }
-            if (tag2 == JS_TAG_FLOAT64) {
-                d2 = JS_VALUE_GET_FLOAT64(op2);
-            } else {
-                d2 = JS_VALUE_GET_INT(op2);
-            }
-            res = (d1 == d2);
+            res = fx_compare(op1, op2) == 0;
         } else {
             res = js_compare_bigint(ctx, OP_eq, op1, op2);
             if (res < 0)
@@ -16665,7 +16300,7 @@ static bool js_strict_eq2(JSContext *ctx, JSValueConst op1, JSValueConst op2,
 {
     bool res;
     int tag1, tag2;
-    double d1, d2;
+
 
     tag1 = JS_VALUE_GET_NORM_TAG(op1);
     tag2 = JS_VALUE_GET_NORM_TAG(op2);
@@ -16713,42 +16348,13 @@ static bool js_strict_eq2(JSContext *ctx, JSValueConst op1, JSValueConst op2,
             res = JS_VALUE_GET_OBJ(op1) == JS_VALUE_GET_OBJ(op2);
         break;
     case JS_TAG_INT:
-        d1 = JS_VALUE_GET_INT(op1);
-        if (tag2 == JS_TAG_INT) {
-            d2 = JS_VALUE_GET_INT(op2);
-            goto number_test;
-        } else if (tag2 == JS_TAG_FLOAT64) {
-            d2 = JS_VALUE_GET_FLOAT64(op2);
-            goto number_test;
-        } else {
-            res = false;
-        }
-        break;
     case JS_TAG_FLOAT64:
-        d1 = JS_VALUE_GET_FLOAT64(op1);
-        if (tag2 == JS_TAG_FLOAT64) {
-            d2 = JS_VALUE_GET_FLOAT64(op2);
-        } else if (tag2 == JS_TAG_INT) {
-            d2 = JS_VALUE_GET_INT(op2);
-        } else {
-            res = false;
-            break;
-        }
-    number_test:
-        if (unlikely(eq_mode >= JS_EQ_SAME_VALUE)) {
-            JSFloat64Union u1, u2;
-            /* NaN is not always normalized, so this test is necessary */
-            if (isnan(d1) || isnan(d2)) {
-                res = isnan(d1) == isnan(d2);
-            } else if (eq_mode == JS_EQ_SAME_VALUE_ZERO) {
-                res = (d1 == d2); /* +0 == -0 */
-            } else {
-                u1.d = d1;
-                u2.d = d2;
-                res = (u1.u64 == u2.u64); /* +0 != -0 */
-            }
-        } else {
-            res = (d1 == d2); /* if NaN return false and +0 == -0 */
+        res = JS_IsNumber(op2) && fx_compare(op1, op2) == 0;
+        if (eq_mode >= JS_EQ_SAME_VALUE) {
+            if (JS_VALUE_IS_NAN(op1))
+                res = JS_VALUE_IS_NAN(op2);
+            else if (eq_mode == JS_EQ_SAME_VALUE)
+                res = res && fx_negative(op1) == fx_negative(op2);
         }
         break;
     case JS_TAG_SHORT_BIG_INT:
@@ -20508,43 +20114,14 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             BREAK;
 
         CASE(OP_add):
-            {
-                JSValue op1, op2;
-                op1 = sp[-2];
-                op2 = sp[-1];
-                if (likely(JS_VALUE_IS_BOTH_INT(op1, op2))) {
-                    int64_t r;
-                    r = (int64_t)JS_VALUE_GET_INT(op1) + JS_VALUE_GET_INT(op2);
-                    if (unlikely(r < INT32_MIN || r > INT32_MAX))
-                        sp[-2] = js_float64(r);
-                    else
-                        sp[-2] = js_int32(r);
-                    sp--;
-                } else if (JS_VALUE_IS_BOTH_FLOAT(op1, op2)) {
-                    JS_X87_FPCW_SAVE_AND_ADJUST(fpcw);
-                    sp[-2] = js_float64(JS_VALUE_GET_FLOAT64(op1) +
-                                        JS_VALUE_GET_FLOAT64(op2));
-                    JS_X87_FPCW_RESTORE(fpcw);
-                    sp--;
-                } else if (JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(op1)) ||
-                           JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(op2))) {
-                    /* mixed int/float; the BOTH_FLOAT fast path above is unchanged */
-                    double d1, d2;
-                    if (!js_arith_to_float64(op1, &d1) ||
-                        !js_arith_to_float64(op2, &d2))
-                        goto add_slow_case;
-                    JS_X87_FPCW_SAVE_AND_ADJUST(fpcw);
-                    sp[-2] = js_float64(d1 + d2);
-                    JS_X87_FPCW_RESTORE(fpcw);
-                    sp--;
-                } else {
-                add_slow_case:
-                    sf->cur_pc = pc;
-                    if (js_add_slow(ctx, sp))
-                        goto exception;
-                    sp--;
-                }
+            if (JS_IsNumber(sp[-2]) && JS_IsNumber(sp[-1])) {
+                sp[-2] = fx_add(sp[-2], sp[-1], false);
+            } else {
+                sf->cur_pc = pc;
+                if (js_add_slow(ctx, sp))
+                    goto exception;
             }
+            sp--;
             BREAK;
         CASE(OP_add_loc):
             {
@@ -20559,7 +20136,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     r = (int64_t)JS_VALUE_GET_INT(*pv) +
                         JS_VALUE_GET_INT(sp[-1]);
                     if (unlikely((int)r != r))
-                        *pv = __JS_NewFloat64((double)r);
+                        *pv = js_int64(r);
                     else
                         *pv = js_int32(r);
                     sp--;
@@ -20590,118 +20167,12 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             }
             BREAK;
         CASE(OP_sub):
-            {
-                JSValue op1, op2;
-                op1 = sp[-2];
-                op2 = sp[-1];
-                if (likely(JS_VALUE_IS_BOTH_INT(op1, op2))) {
-                    int64_t r;
-                    r = (int64_t)JS_VALUE_GET_INT(op1) - JS_VALUE_GET_INT(op2);
-                    if (unlikely((int)r != r))
-                        sp[-2] = __JS_NewFloat64((double)r);
-                    else
-                        sp[-2] = js_int32(r);
-                    sp--;
-                } else if (JS_VALUE_IS_BOTH_FLOAT(op1, op2)) {
-                    JS_X87_FPCW_SAVE_AND_ADJUST(fpcw);
-                    sp[-2] = js_float64(JS_VALUE_GET_FLOAT64(op1) -
-                                        JS_VALUE_GET_FLOAT64(op2));
-                    JS_X87_FPCW_RESTORE(fpcw);
-                    sp--;
-                } else if (JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(op1)) ||
-                           JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(op2))) {
-                    /* mixed int/float; the BOTH_FLOAT fast path above is unchanged */
-                    double d1, d2;
-                    if (!js_arith_to_float64(op1, &d1) ||
-                        !js_arith_to_float64(op2, &d2))
-                        goto binary_arith_slow;
-                    JS_X87_FPCW_SAVE_AND_ADJUST(fpcw);
-                    sp[-2] = js_float64(d1 - d2);
-                    JS_X87_FPCW_RESTORE(fpcw);
-                    sp--;
-                } else {
-                    goto binary_arith_slow;
-                }
-            }
-            BREAK;
         CASE(OP_mul):
-            {
-                JSValue op1, op2;
-                double d;
-                op1 = sp[-2];
-                op2 = sp[-1];
-                if (likely(JS_VALUE_IS_BOTH_INT(op1, op2))) {
-                    int32_t v1, v2;
-                    int64_t r;
-                    v1 = JS_VALUE_GET_INT(op1);
-                    v2 = JS_VALUE_GET_INT(op2);
-                    r = (int64_t)v1 * v2;
-                    if (unlikely((int)r != r)) {
-                        d = (double)r;
-                        goto mul_fp_res;
-                    }
-                    /* need to test zero case for -0 result */
-                    if (unlikely(r == 0 && (v1 | v2) < 0)) {
-                        d = -0.0;
-                        goto mul_fp_res;
-                    }
-                    sp[-2] = js_int32(r);
-                    sp--;
-                } else if (JS_VALUE_IS_BOTH_FLOAT(op1, op2)) {
-                    JS_X87_FPCW_SAVE_AND_ADJUST(fpcw);
-                    d = JS_VALUE_GET_FLOAT64(op1) * JS_VALUE_GET_FLOAT64(op2);
-                    JS_X87_FPCW_RESTORE(fpcw);
-                mul_fp_res:
-                    sp[-2] = js_float64(d);
-                    sp--;
-                } else if (JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(op1)) ||
-                           JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(op2))) {
-                    /* mixed int/float; the BOTH_FLOAT fast path above is unchanged */
-                    double d1, d2;
-                    if (!js_arith_to_float64(op1, &d1) ||
-                        !js_arith_to_float64(op2, &d2))
-                        goto binary_arith_slow;
-                    JS_X87_FPCW_SAVE_AND_ADJUST(fpcw);
-                    d = d1 * d2;
-                    JS_X87_FPCW_RESTORE(fpcw);
-                    goto mul_fp_res;
-                } else {
-                    goto binary_arith_slow;
-                }
-            }
-            BREAK;
         CASE(OP_div):
-            {
-                JSValue op1, op2;
-                op1 = sp[-2];
-                op2 = sp[-1];
-                if (likely(JS_VALUE_IS_BOTH_INT(op1, op2))) {
-                    int v1, v2;
-                    v1 = JS_VALUE_GET_INT(op1);
-                    v2 = JS_VALUE_GET_INT(op2);
-                    sp[-2] = js_number((double)v1 / (double)v2);
-                    sp--;
-                } else if (JS_VALUE_IS_BOTH_FLOAT(op1, op2)) {
-                    JS_X87_FPCW_SAVE_AND_ADJUST(fpcw);
-                    sp[-2] = js_number(JS_VALUE_GET_FLOAT64(op1) /
-                                       JS_VALUE_GET_FLOAT64(op2));
-                    JS_X87_FPCW_RESTORE(fpcw);
-                    sp--;
-                } else if (JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(op1)) ||
-                           JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(op2))) {
-                    /* mixed int/float; the BOTH_FLOAT fast path above is unchanged */
-                    double d1, d2;
-                    if (!js_arith_to_float64(op1, &d1) ||
-                        !js_arith_to_float64(op2, &d2))
-                        goto binary_arith_slow;
-                    JS_X87_FPCW_SAVE_AND_ADJUST(fpcw);
-                    sp[-2] = js_number(d1 / d2);
-                    JS_X87_FPCW_RESTORE(fpcw);
-                    sp--;
-                } else {
-                    goto binary_arith_slow;
-                }
-            }
+            if (!JS_IsNumber(sp[-2]) || !JS_IsNumber(sp[-1]))
+                goto binary_arith_slow;
+            sp[-2] = fixed_binary(opcode, sp[-2], sp[-1]);
+            sp--;
             BREAK;
         CASE(OP_mod):
             {
@@ -20747,34 +20218,12 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             }
             BREAK;
         CASE(OP_neg):
-            {
-                JSValue op1;
-                uint32_t tag;
-                int val;
-                double d;
-                op1 = sp[-1];
-                tag = JS_VALUE_GET_TAG(op1);
-                if (tag == JS_TAG_INT) {
-                    val = JS_VALUE_GET_INT(op1);
-                    /* Note: -0 cannot be expressed as integer */
-                    if (unlikely(val == 0)) {
-                        d = -0.0;
-                        goto neg_fp_res;
-                    }
-                    if (unlikely(val == INT32_MIN)) {
-                        d = -(double)val;
-                        goto neg_fp_res;
-                    }
-                    sp[-1] = js_int32(-val);
-                } else if (JS_TAG_IS_FLOAT64(tag)) {
-                    d = -JS_VALUE_GET_FLOAT64(op1);
-                neg_fp_res:
-                    sp[-1] = js_float64(d);
-                } else {
-                    sf->cur_pc = pc;
-                    if (js_unary_arith_slow(ctx, sp, opcode))
-                        goto exception;
-                }
+            if (JS_IsNumber(sp[-1])) {
+                sp[-1] = fx_neg(sp[-1]);
+            } else {
+                sf->cur_pc = pc;
+                if (js_unary_arith_slow(ctx, sp, opcode))
+                    goto exception;
             }
             BREAK;
         CASE(OP_inc):
@@ -24133,7 +23582,9 @@ static int json_parse_number(JSParseState *s, const uint8_t **pp)
             p++;
     }
     s->token.val = TOK_NUMBER;
-    s->token.u.num.val = js_float64(strtod((const char *)p_start, NULL));
+    s->token.u.num.val = js_atof(s->ctx, (const char *)p_start, NULL, 10, 0);
+    if (JS_IsException(s->token.u.num.val))
+        return -1;
     *pp = p;
     return 0;
 }
@@ -28289,6 +27740,30 @@ static __exception int js_parse_unary(JSParseState *s, int parse_flags)
         op = s->token.val;
         if (next_token(s))
             return -1;
+        /* The negative endpoint has no positive Q48.16 counterpart. */
+        if (op == '-' && s->token.val == TOK_NUMBER &&
+            JS_VALUE_GET_TAG(s->token.u.num.val) == JS_TAG_POS_INF) {
+            int next = peek_token(s, false);
+            if (next != '.' && next != '[' && next != '(' && next != TOK_QUESTION_MARK_DOT) {
+                size_t len = s->buf_ptr - s->token.ptr;
+                char *signed_token = js_malloc(s->ctx, len + 2);
+                if (!signed_token)
+                    return -1;
+                signed_token[0] = '-';
+                memcpy(signed_token + 1, s->token.ptr, len);
+                signed_token[len + 1] = 0;
+                JSValue n = js_atof(s->ctx, signed_token, NULL, 0,
+                                    ATOD_ACCEPT_UNDERSCORES | ATOD_ACCEPT_BIN_OCT |
+                                    ATOD_ACCEPT_PREFIX_AFTER_SIGN | ATOD_ACCEPT_LEGACY_OCTAL);
+                js_free(s->ctx, signed_token);
+                if (JS_IsException(n))
+                    return -1;
+                if (JS_VALUE_GET_TAG(n) == JS_TAG_FIXED && fx_raw(n) == INT64_MIN) {
+                    s->token.u.num.val = n;
+                    op = '+';
+                }
+            }
+        }
         if (js_parse_unary(s, PF_POW_FORBIDDEN))
             return -1;
         switch(op) {
@@ -39168,7 +38643,7 @@ typedef enum BCTagEnum {
     BC_TAG_SYMBOL,
 } BCTagEnum;
 
-#define BC_VERSION 30
+#define BC_VERSION 0xb1
 
 typedef struct BCWriterState {
     JSContext *ctx;
@@ -39755,12 +39230,9 @@ static int JS_WriteObjectRec(BCWriterState *s, JSValueConst obj)
         bc_put_sleb128(s, JS_VALUE_GET_INT(obj));
         break;
     case JS_TAG_FLOAT64:
-        {
-            JSFloat64Union u;
-            bc_put_u8(s, BC_TAG_FLOAT64);
-            u.d = JS_VALUE_GET_FLOAT64(obj);
-            bc_put_u64(s, u.u64);
-        }
+        bc_put_u8(s, BC_TAG_FLOAT64);
+        bc_put_u8(s, JS_VALUE_GET_TAG(obj));
+        bc_put_u64(s, (uint64_t)fx_raw(obj));
         break;
     case JS_TAG_STRING:
         {
@@ -41085,11 +40557,13 @@ static JSValue JS_ReadObjectRec(BCReaderState *s)
         break;
     case BC_TAG_FLOAT64:
         {
-            JSFloat64Union u;
-            if (bc_get_u64(s, &u.u64))
+            uint8_t tag;
+            uint64_t bits;
+            if (bc_get_u8(s, &tag) || bc_get_u64(s, &bits))
                 return JS_EXCEPTION;
-            bc_read_trace(s, "%g\n", u.d);
-            obj = js_float64(u.d);
+            if (!JS_TAG_IS_FLOAT64(tag))
+                return JS_ThrowSyntaxError(ctx, "invalid fixed tag");
+            obj = tag == JS_TAG_FIXED ? JS_NewFixed(ctx, (int64_t)bits) : JS_MKVAL(tag, 0);
         }
         break;
     case BC_TAG_STRING:
@@ -47291,12 +46765,7 @@ static JSValue js_number_isInteger(JSContext *ctx, JSValueConst this_val,
 static JSValue js_number_isSafeInteger(JSContext *ctx, JSValueConst this_val,
                                        int argc, JSValueConst *argv)
 {
-    double d;
-    if (!JS_IsNumber(argv[0]))
-        return JS_FALSE;
-    if (unlikely(JS_ToFloat64(ctx, &d, argv[0])))
-        return JS_EXCEPTION;
-    return js_bool(is_safe_integer(d));
+    return js_bool(JS_NumberIsInteger(ctx, argv[0]) && fx_raw(argv[0]) != INT64_MIN);
 }
 
 static const JSCFunctionListEntry js_number_funcs[] = {
@@ -47307,11 +46776,11 @@ static const JSCFunctionListEntry js_number_funcs[] = {
     JS_CFUNC_DEF(&builtin[JS_ATOM_isFinite], 1, js_number_isFinite ),
     JS_CFUNC_DEF(&builtin[JS_ATOM_isInteger], 1, js_number_isInteger ),
     JS_CFUNC_DEF(&builtin[JS_ATOM_isSafeInteger], 1, js_number_isSafeInteger ),
-    JS_PROP_DOUBLE_DEF(&builtin[JS_ATOM_MAX_VALUE], 1.7976931348623157e+308, 0 ),
-    JS_PROP_DOUBLE_DEF(&builtin[JS_ATOM_MIN_VALUE], 5e-324, 0 ),
-    JS_PROP_DOUBLE_DEF(&builtin[JS_ATOM_EPSILON], 2.220446049250313e-16, 0 ), /* ES6 */
-    JS_PROP_DOUBLE_DEF(&builtin[JS_ATOM_MAX_SAFE_INTEGER], 9007199254740991.0, 0 ), /* ES6 */
-    JS_PROP_DOUBLE_DEF(&builtin[JS_ATOM_MIN_SAFE_INTEGER], -9007199254740991.0, 0 ), /* ES6 */
+
+    JS_PROP_DOUBLE_DEF(&builtin[JS_ATOM_MIN_VALUE], 0x1p-16, 0 ),
+    JS_PROP_DOUBLE_DEF(&builtin[JS_ATOM_EPSILON], 0x1p-16, 0 ), /* ES6 */
+    JS_PROP_DOUBLE_DEF(&builtin[JS_ATOM_MAX_SAFE_INTEGER], 140737488355327.0, 0 ), /* ES6 */
+    JS_PROP_DOUBLE_DEF(&builtin[JS_ATOM_MIN_SAFE_INTEGER], -140737488355327.0, 0 ), /* ES6 */
     // workarounds for msvc & djgpp where NAN and INFINITY
     // are not compile-time expressions
     JS_PROP_U2D_DEF(&builtin[JS_ATOM_NaN],               0x7FF8ull<<48, 0 ),
@@ -47356,9 +46825,7 @@ static JSValue js_number_toString(JSContext *ctx, JSValueConst this_val,
                                   int argc, JSValueConst *argv, int magic)
 {
     JSValue val;
-    int base, flags;
-    double d;
-
+    int base;
     val = js_thisNumberValue(ctx, this_val);
     if (JS_IsException(val))
         return val;
@@ -47369,18 +46836,25 @@ static JSValue js_number_toString(JSContext *ctx, JSValueConst this_val,
         if (base < 0)
             goto fail;
     }
-    if (JS_VALUE_GET_TAG(val) == JS_TAG_INT) {
-        char buf1[70];
-        int len;
-        len = i64toa_radix(buf1, JS_VALUE_GET_INT(val), base);
-        return js_new_string8_len(ctx, buf1, len);
+    if (base == 10 || fx_inf(val) || JS_VALUE_IS_NAN(val))
+        return JS_ToString(ctx, val);
+    char buf[72], *out = buf;
+    int64_t raw = fx_raw(val);
+    uint64_t n = raw < 0 ? -(uint64_t)raw : (uint64_t)raw;
+    if (raw < 0)
+        *out++ = '-';
+    out += i64toa_radix(out, n / UNIT, base);
+    uint64_t fraction = n % UNIT;
+    if (fraction) {
+        *out++ = '.';
+        /* Even bases terminate. For odd bases keep at least 16 bits. */
+        for (uint64_t scale = 1; fraction && scale < UNIT; scale *= base) {
+            fraction *= base;
+            *out++ = "0123456789abcdefghijklmnopqrstuvwxyz"[fraction / UNIT];
+            fraction %= UNIT;
+        }
     }
-    if (JS_ToFloat64Free(ctx, &d, val))
-        return JS_EXCEPTION;
-    flags = JS_DTOA_FORMAT_FREE;
-    if (base != 10)
-        flags |= JS_DTOA_EXP_DISABLED;
-    return js_dtoa2(ctx, d, base, 0, flags);
+    return js_new_string8_len(ctx, buf, out - buf);
  fail:
     JS_FreeValue(ctx, val);
     return JS_EXCEPTION;
@@ -47390,77 +46864,61 @@ static JSValue js_number_toFixed(JSContext *ctx, JSValueConst this_val,
                                  int argc, JSValueConst *argv)
 {
     JSValue val;
-    int f, flags;
-    double d;
+    int f;
 
     val = js_thisNumberValue(ctx, this_val);
     if (JS_IsException(val))
         return val;
-    if (JS_ToFloat64Free(ctx, &d, val))
-        return JS_EXCEPTION;
+
     if (JS_ToInt32Sat(ctx, &f, argv[0]))
         return JS_EXCEPTION;
     if (f < 0 || f > 100)
         return JS_ThrowRangeError(ctx, "invalid number of digits");
-    if (fabs(d) >= 1e21)
-        flags = JS_DTOA_FORMAT_FREE;
-    else
-        flags = JS_DTOA_FORMAT_FRAC;
-    return js_dtoa2(ctx, d, 10, f, flags);
+    if (fx_inf(val) || JS_VALUE_IS_NAN(val))
+        return JS_ToString(ctx, val);
+    char buf[128];
+    fx_format(buf, val, f, 0);
+    return JS_NewString(ctx, buf);
 }
 
-static JSValue js_number_toExponential(JSContext *ctx, JSValueConst this_val,
+static JSValue js_number_toExponential(JSContext *ctx, JSValueConst self,
                                        int argc, JSValueConst *argv)
 {
-    JSValue val;
-    int f, flags;
-    double d;
-
-    val = js_thisNumberValue(ctx, this_val);
-    if (JS_IsException(val))
-        return val;
-    if (JS_ToFloat64Free(ctx, &d, val))
+    JSValue val = js_thisNumberValue(ctx, self);
+    int f;
+    char buf[128];
+    if (JS_IsException(val) || JS_ToInt32Sat(ctx, &f, argv[0]))
         return JS_EXCEPTION;
-    if (JS_ToInt32Sat(ctx, &f, argv[0]))
-        return JS_EXCEPTION;
-    if (!isfinite(d)) {
-        return JS_ToStringFree(ctx,  __JS_NewFloat64(d));
-    }
+    if (fx_inf(val) || JS_VALUE_IS_NAN(val))
+        return JS_ToString(ctx, val);
     if (JS_IsUndefined(argv[0])) {
-        flags = JS_DTOA_FORMAT_FREE;
-        f = 0;
-    } else {
-        if (f < 0 || f > 100)
-            return JS_ThrowRangeError(ctx, "invalid number of digits");
-        f++;
-        flags = JS_DTOA_FORMAT_FIXED;
+        fx_print(buf, val);
+        char *p = buf + (buf[0] == '-');
+        while (*p == '0' || *p == '.') p++;
+        char *end = p + strlen(p);
+        while (end > p && end[-1] == '0') end--;
+        f = end == p ? 0 : (int)(end - p) - 1 - (strchr(p, '.') != NULL);
     }
-    return js_dtoa2(ctx, d, 10, f, flags | JS_DTOA_EXP_ENABLED);
+    if (f < 0 || f > 100)
+        return JS_ThrowRangeError(ctx, "invalid number of digits");
+    fx_format(buf, val, f + 1, 1);
+    return JS_NewString(ctx, buf);
 }
 
-static JSValue js_number_toPrecision(JSContext *ctx, JSValueConst this_val,
+static JSValue js_number_toPrecision(JSContext *ctx, JSValueConst self,
                                      int argc, JSValueConst *argv)
 {
-    JSValue val;
+    JSValue val = js_thisNumberValue(ctx, self);
     int p;
-    double d;
-
-    val = js_thisNumberValue(ctx, this_val);
-    if (JS_IsException(val))
-        return val;
-    if (JS_ToFloat64Free(ctx, &d, val))
+    char buf[128];
+    if (JS_IsException(val) || JS_ToInt32Sat(ctx, &p, argv[0]))
         return JS_EXCEPTION;
-    if (JS_IsUndefined(argv[0]))
-        goto to_string;
-    if (JS_ToInt32Sat(ctx, &p, argv[0]))
-        return JS_EXCEPTION;
-    if (!isfinite(d)) {
-    to_string:
-        return JS_ToStringFree(ctx,  __JS_NewFloat64(d));
-    }
+    if (JS_IsUndefined(argv[0]) || fx_inf(val) || JS_VALUE_IS_NAN(val))
+        return JS_ToString(ctx, val);
     if (p < 1 || p > 100)
         return JS_ThrowRangeError(ctx, "invalid number of digits");
-    return js_dtoa2(ctx, d, 10, p, JS_DTOA_FORMAT_FIXED);
+    fx_format(buf, val, p, 2);
+    return JS_NewString(ctx, buf);
 }
 
 static const JSCFunctionListEntry js_number_proto_funcs[] = {
@@ -49336,157 +48794,6 @@ static const JSCFunctionListEntry js_string_iterator_proto_funcs[] = {
 /* Math */
 
 /* precondition: a and b are not NaN */
-static double js_fmin(double a, double b)
-{
-    if (a == 0 && b == 0) {
-        JSFloat64Union a1, b1;
-        a1.d = a;
-        b1.d = b;
-        a1.u64 |= b1.u64;
-        return a1.d;
-    } else {
-        return a < b ? a : b;
-    }
-}
-
-/* precondition: a and b are not NaN */
-static double js_fmax(double a, double b)
-{
-    if (a == 0 && b == 0) {
-        JSFloat64Union a1, b1;
-        a1.d = a;
-        b1.d = b;
-        a1.u64 &= b1.u64;
-        return a1.d;
-    } else {
-        return a < b ? b : a;
-    }
-}
-
-static JSValue js_math_min_max(JSContext *ctx, JSValueConst this_val,
-                               int argc, JSValueConst *argv, int magic)
-{
-    bool is_max = magic;
-    double r, a;
-    int i;
-    uint32_t tag;
-
-    if (unlikely(argc == 0)) {
-        return js_float64(is_max ? -INFINITY : INFINITY);
-    }
-
-    tag = JS_VALUE_GET_TAG(argv[0]);
-    if (tag == JS_TAG_INT) {
-        int a1, r1 = JS_VALUE_GET_INT(argv[0]);
-        for(i = 1; i < argc; i++) {
-            tag = JS_VALUE_GET_TAG(argv[i]);
-            if (tag != JS_TAG_INT) {
-                r = r1;
-                goto generic_case;
-            }
-            a1 = JS_VALUE_GET_INT(argv[i]);
-            if (is_max)
-                r1 = max_int(r1, a1);
-            else
-                r1 = min_int(r1, a1);
-
-        }
-        return js_int32(r1);
-    } else {
-        if (JS_ToFloat64(ctx, &r, argv[0]))
-            return JS_EXCEPTION;
-        i = 1;
-    generic_case:
-        while (i < argc) {
-            if (JS_ToFloat64(ctx, &a, argv[i]))
-                return JS_EXCEPTION;
-            if (!isnan(r)) {
-                if (isnan(a)) {
-                    r = a;
-                } else {
-                    if (is_max)
-                        r = js_fmax(r, a);
-                    else
-                        r = js_fmin(r, a);
-                }
-            }
-            i++;
-        }
-        return js_number(r);
-    }
-}
-
-static double js_math_sign(double a)
-{
-    if (isnan(a) || a == 0.0)
-        return a;
-    if (a < 0)
-        return -1;
-    else
-        return 1;
-}
-
-static double js_math_round(double a)
-{
-    JSFloat64Union u;
-    uint64_t frac_mask, one;
-    unsigned int e, s;
-
-    u.d = a;
-    e = (u.u64 >> 52) & 0x7ff;
-    if (e < 1023) {
-        /* abs(a) < 1 */
-        if (e == (1023 - 1) && u.u64 != 0xbfe0000000000000) {
-            /* abs(a) > 0.5 or a = 0.5: return +/-1.0 */
-            u.u64 = (u.u64 & ((uint64_t)1 << 63)) | ((uint64_t)1023 << 52);
-        } else {
-            /* return +/-0.0 */
-            u.u64 &= (uint64_t)1 << 63;
-        }
-    } else if (e < (1023 + 52)) {
-        s = u.u64 >> 63;
-        one = (uint64_t)1 << (52 - (e - 1023));
-        frac_mask = one - 1;
-        u.u64 += (one >> 1) - s;
-        u.u64 &= ~frac_mask; /* truncate to an integer */
-    }
-    /* otherwise: abs(a) >= 2^52, or NaN, +/-Infinity: no change */
-    return u.d;
-}
-
-static JSValue js_math_hypot(JSContext *ctx, JSValueConst this_val,
-                             int argc, JSValueConst *argv)
-{
-    double r, a;
-    int i;
-
-    r = 0;
-    if (argc > 0) {
-        if (JS_ToFloat64(ctx, &r, argv[0]))
-            return JS_EXCEPTION;
-        if (argc == 1) {
-            r = fabs(r);
-        } else {
-            /* use the built-in function to minimize precision loss */
-            for (i = 1; i < argc; i++) {
-                if (JS_ToFloat64(ctx, &a, argv[i]))
-                    return JS_EXCEPTION;
-                r = hypot(r, a);
-            }
-        }
-    }
-    return js_float64(r);
-}
-
-static double js_math_f16round(double a)
-{
-    return fromfp16(tofp16(a));
-}
-
-static double js_math_fround(double a)
-{
-    return (float)a;
-}
 
 static JSValue js_math_imul(JSContext *ctx, JSValueConst this_val,
                             int argc, JSValueConst *argv)
@@ -49517,219 +48824,14 @@ static JSValue js_math_clz32(JSContext *ctx, JSValueConst this_val,
     return js_int32(r);
 }
 
-/* we add one extra limb to avoid having to test for overflows during the sum */
-#define SUM_PRECISE_ACC_LEN 34
-
-typedef enum {
-    SUM_PRECISE_STATE_MINUS_ZERO,
-    SUM_PRECISE_STATE_FINITE,
-    SUM_PRECISE_STATE_INFINITY,
-    SUM_PRECISE_STATE_MINUS_INFINITY, /* must be after SUM_PRECISE_STATE_INFINITY */
-    SUM_PRECISE_STATE_NAN, /* must be after SUM_PRECISE_STATE_MINUS_INFINITY */
-} SumPreciseStateEnum;
-
-typedef struct {
-    uint64_t acc[SUM_PRECISE_ACC_LEN];
-    int n_limbs; /* acc is not necessarily normalized */
-    SumPreciseStateEnum state;
-} SumPreciseState;
-
-static void sum_precise_init(SumPreciseState *s)
-{
-    s->state = SUM_PRECISE_STATE_MINUS_ZERO;
-    s->acc[0] = 0;
-    s->n_limbs = 1;
-}
-
-#define ADDC64(res, carry_out, op1, op2, carry_in)      \
-do {                                                    \
-    uint64_t __v, __a, __k, __k1;                       \
-    __v = (op1);                                        \
-    __a = __v + (op2);                                  \
-    __k1 = __a < __v;                                   \
-    __k = (carry_in);                                   \
-    __a = __a + __k;                                    \
-    carry_out = (__a < __k) | __k1;                     \
-    res = __a;                                          \
-} while (0)
-
-static void sum_precise_add(SumPreciseState *s, double d)
-{
-    uint64_t a, m, a0, carry, acc_sign, a_sign;
-    int sgn, e, p, n, i;
-    unsigned shift;
-
-    a = float64_as_uint64(d);
-    sgn = a >> 63;
-    e = (a >> 52) & ((1 << 11) - 1);
-    m = a & (((uint64_t)1 << 52) - 1);
-    if (unlikely(e == 2047)) {
-        if (m == 0) {
-            /* +/- infinity */
-            if (s->state == SUM_PRECISE_STATE_NAN ||
-                (s->state == SUM_PRECISE_STATE_MINUS_INFINITY && !sgn) ||
-                (s->state == SUM_PRECISE_STATE_INFINITY && sgn)) {
-                s->state = SUM_PRECISE_STATE_NAN;
-            } else {
-                s->state = SUM_PRECISE_STATE_INFINITY + sgn;
-            }
-        } else {
-            /* NaN */
-            s->state = SUM_PRECISE_STATE_NAN;
-        }
-    } else if (e == 0) {
-        if (likely(m == 0)) {
-            /* zero */
-            if (s->state == SUM_PRECISE_STATE_MINUS_ZERO && !sgn)
-                s->state = SUM_PRECISE_STATE_FINITE;
-        } else {
-            /* subnormal */
-            p = 0;
-            shift = 0;
-            goto add;
-        }
-    } else {
-        m |= (uint64_t)1 << 52;
-        shift = e - 1;
-        p = shift / 64;
-        /* 'p' is the position of a0 in acc */
-        shift %= 64;
-    add:
-        if (s->state >= SUM_PRECISE_STATE_INFINITY)
-            return;
-        s->state = SUM_PRECISE_STATE_FINITE;
-        n = s->n_limbs;
-
-        acc_sign = (int64_t)s->acc[n - 1] >> 63;
-
-        /* sign extend acc */
-        for(i = n; i <= p; i++)
-            s->acc[i] = acc_sign;
-
-        carry = sgn;
-        a_sign = -sgn;
-        a0 = m << shift;
-        ADDC64(s->acc[p], carry, s->acc[p], a0 ^ a_sign, carry);
-        if (shift >= 12) {
-            p++;
-            if (p >= n)
-                s->acc[p] = acc_sign;
-            a0 = m >> (64 - shift);
-            ADDC64(s->acc[p], carry, s->acc[p], a0 ^ a_sign, carry);
-        }
-        p++;
-        if (p >= n) {
-            n = p;
-        } else {
-            /* carry */
-            for(i = p; i < n; i++) {
-                /* if 'a' positive: stop condition: carry = 0.
-                   if 'a' negative: stop condition: carry = 1. */
-                if (carry == sgn)
-                    goto done;
-                ADDC64(s->acc[i], carry, s->acc[i], a_sign, carry);
-            }
-        }
-
-        /* extend the accumulator if needed */
-        a0 = carry + acc_sign + a_sign;
-        /* -1 <= a0 <= 1 (if both acc and a are negative, carry is set) */
-        if (a0 != ((int64_t)s->acc[n - 1] >> 63)) {
-            s->acc[n++] = a0;
-        }
-    done:
-        s->n_limbs = n;
-    }
-}
-
-static double sum_precise_get_result(SumPreciseState *s)
-{
-    int n, shift, e, p, is_neg, i;
-    uint64_t m, addend, carry;
-
-    if (s->state != SUM_PRECISE_STATE_FINITE) {
-        switch(s->state) {
-        default:
-        case SUM_PRECISE_STATE_MINUS_ZERO:
-            return -0.0;
-        case SUM_PRECISE_STATE_INFINITY:
-            return INFINITY;
-        case SUM_PRECISE_STATE_MINUS_INFINITY:
-            return -INFINITY;
-        case SUM_PRECISE_STATE_NAN:
-            return NAN;
-        }
-    }
-
-    /* extract the sign and absolute value */
-    n = s->n_limbs;
-    is_neg = s->acc[n - 1] >> 63;
-    if (is_neg) {
-        /* acc = -acc */
-        carry = 1;
-        for(i = 0; i < n; i++) {
-            ADDC64(s->acc[i], carry, ~s->acc[i], 0, carry);
-        }
-    }
-    /* normalize */
-    while (n > 0 && s->acc[n - 1] == 0)
-        n--;
-    /* zero result. The spec tells it is always positive in the finite case */
-    if (n == 0)
-        return 0.0;
-    /* subnormal case */
-    if (n == 1 && s->acc[0] < ((uint64_t)1 << 52))
-        return uint64_as_float64(((uint64_t)is_neg << 63) | s->acc[0]);
-    /* normal case */
-    e = n * 64;
-    p = n - 1;
-    m = s->acc[p];
-    shift = clz64(m);
-    e = e - shift - 52;
-    if (shift != 0) {
-        m <<= shift;
-        if (p > 0) {
-            int shift1;
-            uint64_t nz;
-            p--;
-            shift1 = 64 - shift;
-            nz = s->acc[p] & (((uint64_t)1 << shift1) - 1);
-            m = m | (s->acc[p] >> shift1) | (nz != 0);
-        }
-    }
-    if ((m & ((1 << 10) - 1)) == 0) {
-        /* see if the LSB part is non zero for the final rounding  */
-        while (p > 0) {
-            p--;
-            if (s->acc[p] != 0) {
-                m |= 1;
-                break;
-            }
-        }
-    }
-    /* rounding to nearest with ties to even */
-    addend = (1 << 10) - 1 + ((m >> 11) & 1);
-    m = (m + addend) >> 11;
-    /* handle overflow in the rounding */
-    if (m == 0)
-        e++;
-    if (unlikely(e >= 2047)) {
-        /* infinity */
-        return uint64_as_float64(((uint64_t)is_neg << 63) | ((uint64_t)2047 << 52));
-    } else {
-        m &= (((uint64_t)1 << 52) - 1);
-        return uint64_as_float64(((uint64_t)is_neg << 63) | ((uint64_t)e << 52) | m);
-    }
-}
 
 static JSValue js_math_sumPrecise(JSContext *ctx, JSValueConst this_val,
                                   int argc, JSValueConst *argv)
 {
     JSValue iter, next, item, ret;
-    uint32_t tag;
     int done;
-    double d;
-    SumPreciseState s_s, *s = &s_s;
+    uint64_t lo = 0, hi = 0;
+    JSValue special = JS_MKVAL(JS_TAG_NEG_ZERO, 0);
 
     iter = JS_GetIterator(ctx, argv[0], /*is_async*/false);
     if (JS_IsException(iter))
@@ -49738,27 +48840,35 @@ static JSValue js_math_sumPrecise(JSContext *ctx, JSValueConst this_val,
     next = JS_GetProperty(ctx, iter, JS_ATOM_next);
     if (JS_IsException(next))
         goto fail;
-    sum_precise_init(s);
+
     for (;;) {
         item = JS_IteratorNext(ctx, iter, next, 0, NULL, &done);
         if (JS_IsException(item))
             goto fail;
         if (done)
             break;
-        tag = JS_VALUE_GET_TAG(item);
-        if (JS_TAG_IS_FLOAT64(tag)) {
-            d = JS_VALUE_GET_FLOAT64(item);
-        } else if (tag == JS_TAG_INT) {
-            d = JS_VALUE_GET_INT(item);
-        } else {
+        if (!JS_IsNumber(item)) {
             JS_FreeValue(ctx, item);
             JS_ThrowTypeError(ctx, "not a number");
             JS_IteratorClose(ctx, iter, /*is_exception_pending*/true);
             goto fail;
         }
-        sum_precise_add(s, d);
+        if (fx_inf(item) || JS_VALUE_IS_NAN(item)) {
+            special = fx_add(special, item, false);
+        } else {
+            int64_t x = fx_raw(item);
+            hi += (lo + (uint64_t)x < lo) - (x < 0);
+            lo += (uint64_t)x;
+            if (JS_VALUE_GET_TAG(special) == JS_TAG_NEG_ZERO && JS_VALUE_GET_TAG(item) != JS_TAG_NEG_ZERO)
+                special = js_int32(0);
+        }
     }
-    ret = js_float64(sum_precise_get_result(s));
+    if (JS_VALUE_GET_TAG(special) != JS_TAG_INT)
+        ret = special;
+    else if (hi != (uint64_t)-(lo >> 63))
+        ret = JS_MKVAL(hi >> 63 ? JS_TAG_NEG_INF : JS_TAG_POS_INF, 0);
+    else
+        ret = JS_NewFixed(ctx, (int64_t)lo);
 fail:
     JS_FreeValue(ctx, iter);
     JS_FreeValue(ctx, next);
@@ -49780,94 +48890,66 @@ static uint64_t xorshift64star(uint64_t *pstate)
 static JSValue js_math_random(JSContext *ctx, JSValueConst this_val,
                               int argc, JSValueConst *argv)
 {
-    JSFloat64Union u;
-    uint64_t v;
-
-    v = xorshift64star(&ctx->random_state);
-    /* 1.0 <= u.d < 2 */
-    u.u64 = ((uint64_t)0x3ff << 52) | (v >> 12);
-    return js_float64(u.d - 1.0);
+    return JS_NewFixed(ctx, xorshift64star(&ctx->random_state) >> 48);
 }
 
-/* use local wrappers for math functions to
-   - avoid initializing data with dynamic library entry points.
-   - avoid some overhead if the call can be inlined at compile or link time.
- */
-static double js_math_fabs(double d) { return fabs(d); }
-static double js_math_floor(double d) { return floor(d); }
-static double js_math_ceil(double d) { return ceil(d); }
-static double js_math_sqrt(double d) { return sqrt(d); }
-static double js_math_acos(double d) { return acos(d); }
-static double js_math_asin(double d) { return asin(d); }
-static double js_math_atan(double d) { return atan(d); }
-static double js_math_atan2(double a, double b) { return atan2(a, b); }
-static double js_math_cos(double d) { return cos(d); }
-static double js_math_exp(double d) { return exp(d); }
-static double js_math_log(double d) { return log(d); }
-static double js_math_sin(double d) { return sin(d); }
-static double js_math_tan(double d) { return tan(d); }
-static double js_math_trunc(double d) { return trunc(d); }
-static double js_math_cosh(double d) { return cosh(d); }
-static double js_math_sinh(double d) { return sinh(d); }
-static double js_math_tanh(double d) { return tanh(d); }
-static double js_math_acosh(double d) { return acosh(d); }
-static double js_math_asinh(double d) { return asinh(d); }
-static double js_math_atanh(double d) { return atanh(d); }
-static double js_math_expm1(double d) { return expm1(d); }
-static double js_math_log1p(double d) { return log1p(d); }
-static double js_math_log2(double d) { return log2(d); }
-static double js_math_log10(double d) { return log10(d); }
-static double js_math_cbrt(double d) { return cbrt(d); }
+void JS_SetRandomSeed(JSContext *ctx, uint64_t seed) { ctx->random_state = seed ? seed : 1; }
+uint64_t JS_GetRandomState(JSContext *ctx) { return ctx->random_state; }
+void JS_SetRandomState(JSContext *ctx, uint64_t state) { JS_SetRandomSeed(ctx, state); }
+void JS_SetSimulationTime(JSRuntime *rt, int64_t ns) { rt->simulation_ns = ns; }
+int64_t JS_GetSimulationTime(JSRuntime *rt) { return rt->simulation_ns; }
+void JS_SetHostAccess(JSRuntime *rt, bool enabled) { rt->allow_host = enabled; }
+
 
 static const JSCFunctionListEntry js_math_funcs[] = {
-    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_min], 2, js_math_min_max, 0 ),
-    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_max], 2, js_math_min_max, 1 ),
-    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_abs], 1, f_f, js_math_fabs ),
-    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_floor], 1, f_f, js_math_floor ),
-    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_ceil], 1, f_f, js_math_ceil ),
-    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_round], 1, f_f, js_math_round ),
-    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_sqrt], 1, f_f, js_math_sqrt ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_min], 2, fx_minmax, 0 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_max], 2, fx_minmax, 1 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_abs], 1, fx_math, FX_abs ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_floor], 1, fx_math, FX_floor ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_ceil], 1, fx_math, FX_ceil ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_round], 1, fx_math, FX_round ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_sqrt], 1, fx_math, FX_sqrt ),
 
-    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_acos], 1, f_f, js_math_acos ),
-    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_asin], 1, f_f, js_math_asin ),
-    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_atan], 1, f_f, js_math_atan ),
-    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_atan2], 2, f_f_f, js_math_atan2 ),
-    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_cos], 1, f_f, js_math_cos ),
-    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_exp], 1, f_f, js_math_exp ),
-    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_log], 1, f_f, js_math_log ),
-    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_pow], 2, f_f_f, js_math_pow ),
-    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_sin], 1, f_f, js_math_sin ),
-    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_tan], 1, f_f, js_math_tan ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_acos], 1, fx_math, FX_acos ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_asin], 1, fx_math, FX_asin ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_atan], 1, fx_math, FX_atan ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_atan2], 2, fx_math, FX_atan2 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_cos], 1, fx_math, FX_cos ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_exp], 1, fx_math, FX_exp ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_log], 1, fx_math, FX_log ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_pow], 2, fx_math, FX_pow ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_sin], 1, fx_math, FX_sin ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_tan], 1, fx_math, FX_tan ),
     /* ES6 */
-    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_trunc], 1, f_f, js_math_trunc ),
-    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_sign], 1, f_f, js_math_sign ),
-    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_cosh], 1, f_f, js_math_cosh ),
-    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_sinh], 1, f_f, js_math_sinh ),
-    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_tanh], 1, f_f, js_math_tanh ),
-    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_acosh], 1, f_f, js_math_acosh ),
-    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_asinh], 1, f_f, js_math_asinh ),
-    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_atanh], 1, f_f, js_math_atanh ),
-    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_expm1], 1, f_f, js_math_expm1 ),
-    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_log1p], 1, f_f, js_math_log1p ),
-    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_log2], 1, f_f, js_math_log2 ),
-    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_log10], 1, f_f, js_math_log10 ),
-    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_cbrt], 1, f_f, js_math_cbrt ),
-    JS_CFUNC_DEF(&builtin[JS_ATOM_hypot], 2, js_math_hypot ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_trunc], 1, fx_math, FX_trunc ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_sign], 1, fx_math, FX_sign ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_cosh], 1, fx_math, FX_cosh ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_sinh], 1, fx_math, FX_sinh ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_tanh], 1, fx_math, FX_tanh ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_acosh], 1, fx_math, FX_acosh ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_asinh], 1, fx_math, FX_asinh ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_atanh], 1, fx_math, FX_atanh ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_expm1], 1, fx_math, FX_expm1 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_log1p], 1, fx_math, FX_log1p ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_log2], 1, fx_math, FX_log2 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_log10], 1, fx_math, FX_log10 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_cbrt], 1, fx_math, FX_cbrt ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_hypot], 2, fx_hypot ),
     JS_CFUNC_DEF(&builtin[JS_ATOM_random], 0, js_math_random ),
-    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_f16round], 1, f_f, js_math_f16round ),
-    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_fround], 1, f_f, js_math_fround ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_f16round], 1, fx_math, FX_f16round ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_fround], 1, fx_math, FX_fround ),
     JS_CFUNC_DEF(&builtin[JS_ATOM_imul], 2, js_math_imul ),
     JS_CFUNC_DEF(&builtin[JS_ATOM_clz32], 1, js_math_clz32 ),
     JS_CFUNC_DEF(&builtin[JS_ATOM_sumPrecise], 1, js_math_sumPrecise ),
     JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "Math", JS_PROP_CONFIGURABLE ),
-    JS_PROP_DOUBLE_DEF(&builtin[JS_ATOM_E], 2.718281828459045, 0 ),
-    JS_PROP_DOUBLE_DEF(&builtin[JS_ATOM_LN10], 2.302585092994046, 0 ),
-    JS_PROP_DOUBLE_DEF(&builtin[JS_ATOM_LN2], 0.6931471805599453, 0 ),
-    JS_PROP_DOUBLE_DEF(&builtin[JS_ATOM_LOG2E], 1.4426950408889634, 0 ),
-    JS_PROP_DOUBLE_DEF(&builtin[JS_ATOM_LOG10E], 0.4342944819032518, 0 ),
-    JS_PROP_DOUBLE_DEF(&builtin[JS_ATOM_PI], 3.141592653589793, 0 ),
-    JS_PROP_DOUBLE_DEF(&builtin[JS_ATOM_SQRT1_2], 0.7071067811865476, 0 ),
-    JS_PROP_DOUBLE_DEF(&builtin[JS_ATOM_SQRT2], 1.4142135623730951, 0 ),
+    JS_PROP_DOUBLE_DEF(&builtin[JS_ATOM_E], FX_CONST_E, 0 ),
+    JS_PROP_DOUBLE_DEF(&builtin[JS_ATOM_LN10], FX_CONST_LN10, 0 ),
+    JS_PROP_DOUBLE_DEF(&builtin[JS_ATOM_LN2], FX_CONST_LN2, 0 ),
+    JS_PROP_DOUBLE_DEF(&builtin[JS_ATOM_LOG2E], FX_CONST_LOG2E, 0 ),
+    JS_PROP_DOUBLE_DEF(&builtin[JS_ATOM_LOG10E], FX_CONST_LOG10E, 0 ),
+    JS_PROP_DOUBLE_DEF(&builtin[JS_ATOM_PI], FX_CONST_PI, 0 ),
+    JS_PROP_DOUBLE_DEF(&builtin[JS_ATOM_SQRT1_2], FX_CONST_SQRT1_2, 0 ),
+    JS_PROP_DOUBLE_DEF(&builtin[JS_ATOM_SQRT2], FX_CONST_SQRT2, 0 ),
 };
 
 static const JSCFunctionListEntry js_math_obj[] = {
@@ -49881,6 +48963,7 @@ static int64_t js_realtime_ns(JSRuntime *rt)
 {
     if (rt->realtime_clock)
         return rt->realtime_clock(rt->clock_opaque);
+    if (!rt->allow_host) return rt->simulation_ns;
 #ifdef QJS_DISABLE_OS_CLOCK
     return 0;
 #else
@@ -49894,6 +48977,7 @@ static int64_t js_monotonic_ns(JSRuntime *rt)
 {
     if (rt->monotonic_clock)
         return rt->monotonic_clock(rt->clock_opaque);
+    if (!rt->allow_host) return rt->simulation_ns;
 #ifdef QJS_DISABLE_OS_CLOCK
     return 0;
 #else
@@ -49962,6 +49046,7 @@ static int getTimezoneOffset(JSRuntime *rt, int64_t time)
 {
     int offset;
 
+
     if (rt->timezone_offset) {
         offset = rt->timezone_offset(rt->clock_opaque, time);
         // keep a misbehaving callback from pushing dates out of range
@@ -49971,6 +49056,7 @@ static int getTimezoneOffset(JSRuntime *rt, int64_t time)
             offset = 24 * 60;
         return offset;
     }
+    if (!rt->allow_host) return 0;
 #ifdef QJS_DISABLE_OS_CLOCK
     return 0;
 #else
@@ -52498,7 +51584,7 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
             goto exception;
         goto concat_value;
     case JS_TAG_FLOAT64:
-        if (!isfinite(JS_VALUE_GET_FLOAT64(val))) {
+        if (fx_inf(val) || JS_VALUE_IS_NAN(val)) {
             val = JS_NULL;
         }
         goto concat_value;
@@ -54156,7 +53242,7 @@ static JSValue map_normalize_key(JSContext *ctx, JSValue key)
     uint32_t tag = JS_VALUE_GET_TAG(key);
     // convert -0.0 to +0.0
     // not a leak; |key| and return value are not heap-allocated
-    if (JS_TAG_IS_FLOAT64(tag) && JS_VALUE_GET_FLOAT64(key) == 0.0)
+    if (tag == JS_TAG_NEG_ZERO)
         return js_int32(0);
     return key;
 }
@@ -54200,15 +53286,11 @@ static uint32_t map_hash_key(JSContext *ctx, JSValueConst key)
         u.u64 = (uint32_t)JS_VALUE_GET_SHORT_BIG_INT(key);
         break;
     case JS_TAG_INT:
-        // same hash as the float64 that is equal to it
-        u.d = JS_VALUE_GET_INT(key);
-        tag = JS_TAG_FLOAT64;
-        break;
     case JS_TAG_FLOAT64:
-        u.d = JS_VALUE_GET_FLOAT64(key);
-        /* normalize the NaN */
-        if (isnan(u.d))
-            u.d = NAN;
+        tag = JS_TAG_FIXED;
+        u.u64 = fx_raw(key);
+        if (fx_inf(key) || JS_VALUE_IS_NAN(key))
+            tag = JS_VALUE_GET_TAG(key);
         break;
     default:
         u.u64 = 0;
@@ -59316,22 +58398,9 @@ static JSValue JS_ToBigIntCtorFree(JSContext *ctx, JSValue val)
     case JS_TAG_BIG_INT:
         break;
     case JS_TAG_FLOAT64:
-        {
-            double d = JS_VALUE_GET_FLOAT64(val);
-            JSBigInt *r;
-            int res;
-            r = js_bigint_from_float64(ctx, &res, d);
-            if (!r) {
-                if (res == 0) {
-                    val = JS_EXCEPTION;
-                } else if (res == 1) {
-                    val = JS_ThrowRangeError(ctx, "cannot convert to BigInt: not an integer");
-                } else {
-                    val = JS_ThrowRangeError(ctx, "cannot convert NaN or Infinity to BigInt");                }
-            } else {
-                val = JS_CompactBigInt(ctx, r);
-            }
-        }
+        if (!JS_NumberIsInteger(ctx, val))
+            return JS_ThrowRangeError(ctx, "cannot convert non-integer to BigInt");
+        val = JS_NewBigInt64(ctx, fx_raw(val) / UNIT);
         break;
     case JS_TAG_STRING:
     case JS_TAG_STRING_ROPE:
@@ -59827,6 +58896,10 @@ int JS_AddIntrinsicBaseObjects(JSContext *ctx)
                               JS_NEW_CTOR_PROTO_CLASS);
     if (JS_IsException(obj1))
         return -1;
+    if (JS_DefinePropertyValueStr(ctx, obj1, "MAX_VALUE", JS_NewFixed(ctx, INT64_MAX), 0) < 0) {
+        JS_FreeValue(ctx, obj1);
+        return -1;
+    }
     JS_FreeValue(ctx, obj1);
     if (JS_SetObjectData(ctx, ctx->class_proto[JS_CLASS_NUMBER], js_int32(0)))
         return -1;
@@ -60987,11 +60060,11 @@ static JSValue js_typed_array_at(JSContext *ctx, JSValueConst this_val,
     case JS_CLASS_UINT32_ARRAY:
         return js_uint32(p->u.array.u.uint32_ptr[idx]);
     case JS_CLASS_FLOAT16_ARRAY:
-        return js_float64(fromfp16(p->u.array.u.fp16_ptr[idx]));
+        return fx_decode(p->u.array.u.fp16_ptr[idx], 5, 10);
     case JS_CLASS_FLOAT32_ARRAY:
-        return js_float64(p->u.array.u.float_ptr[idx]);
+        return fx_decode(p->u.array.u.uint32_ptr[idx], 8, 23);
     case JS_CLASS_FLOAT64_ARRAY:
-        return js_float64(p->u.array.u.double_ptr[idx]);
+        return fx_decode(p->u.array.u.uint64_ptr[idx], 11, 52);
     case JS_CLASS_BIG_INT64_ARRAY:
         return JS_NewBigInt64(ctx, p->u.array.u.int64_ptr[idx]);
     case JS_CLASS_BIG_UINT64_ARRAY:
@@ -61365,23 +60438,12 @@ static JSValue js_typed_array_fill(JSContext *ctx, JSValueConst this_val,
         if (JS_ToBigInt64(ctx, (int64_t *)&v64, argv[0]))
             return JS_EXCEPTION;
     } else {
-        double d;
-        if (JS_ToFloat64(ctx, &d, argv[0]))
+        JSValue num = JS_ToNumber(ctx, argv[0]);
+        if (JS_IsException(num))
             return JS_EXCEPTION;
-        if (p->class_id == JS_CLASS_FLOAT16_ARRAY) {
-            v64 = tofp16(d);
-        } else if (p->class_id == JS_CLASS_FLOAT32_ARRAY) {
-            union {
-                float f;
-                uint32_t u32;
-            } u;
-            u.f = d;
-            v64 = u.u32;
-        } else {
-            JSFloat64Union u;
-            u.d = d;
-            v64 = u.u64;
-        }
+        v64 = p->class_id == JS_CLASS_FLOAT16_ARRAY ? fx_encode(num, 5, 10) :
+              p->class_id == JS_CLASS_FLOAT32_ARRAY ? fx_encode(num, 8, 23) :
+              fx_encode(num, 11, 52);
     }
 
     k = 0;
@@ -61500,9 +60562,7 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
     JSObject *p;
     int len, tag, is_int, is_bigint, k, stop, inc, res = -1;
     int64_t v64;
-    double d;
-    float f;
-    uint16_t hf;
+
 
     p = get_typed_array(ctx, this_val);
     if (!p)
@@ -61575,14 +60635,9 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
     if (tag == JS_TAG_INT) {
         is_int = 1;
         v64 = JS_VALUE_GET_INT(argv[0]);
-        d = v64;
-    } else
-    if (tag == JS_TAG_FLOAT64) {
-        d = JS_VALUE_GET_FLOAT64(argv[0]);
-        if (d >= INT64_MIN && d < 0x1p63) {
-            v64 = d;
-            is_int = (v64 == d);
-        }
+    } else if (tag == JS_TAG_FLOAT64) {
+        v64 = fx_raw(argv[0]) / UNIT;
+        is_int = JS_NumberIsInteger(ctx, argv[0]);
     } else if (tag == JS_TAG_BIG_INT || tag == JS_TAG_SHORT_BIG_INT) {
         JSBigIntBuf buf1;
         JSBigInt *p1;
@@ -61610,7 +60665,6 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
         }
         if (JS_ToBigInt64(ctx, &v64, argv[0]))
             goto exception;
-        d = 0;
         is_bigint = 1;
     } else {
         goto done;
@@ -61684,83 +60738,18 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
         }
         break;
     case JS_CLASS_FLOAT16_ARRAY:
-        if (is_bigint)
-            break;
-        if (isnan(d)) {
-            const uint16_t *pv = p->u.array.u.fp16_ptr;
-            /* special case: indexOf returns -1, includes finds NaN */
-            if (special != special_includes)
-                goto done;
-            for (; k != stop; k += inc) {
-                if (isfp16nan(pv[k])) {
-                    res = k;
-                    break;
-                }
-            }
-        } else if (d == 0) {
-            // special case: includes also finds negative zero
-            const uint16_t *pv = p->u.array.u.fp16_ptr;
-            for (; k != stop; k += inc) {
-                if (isfp16zero(pv[k])) {
-                    res = k;
-                    break;
-                }
-            }
-        } else if (hf = tofp16(d), d == fromfp16(hf)) {
-            const uint16_t *pv = p->u.array.u.fp16_ptr;
-            for (; k != stop; k += inc) {
-                if (pv[k] == hf) {
-                    res = k;
-                    break;
-                }
-            }
-        }
-        break;
     case JS_CLASS_FLOAT32_ARRAY:
-        if (is_bigint)
-            break;
-        if (isnan(d)) {
-            const float *pv = p->u.array.u.float_ptr;
-            /* special case: indexOf returns -1, includes finds NaN */
-            if (special != special_includes)
-                goto done;
-            for (; k != stop; k += inc) {
-                if (isnan(pv[k])) {
-                    res = k;
-                    break;
-                }
-            }
-        } else if ((f = (float)d) == d) {
-            const float *pv = p->u.array.u.float_ptr;
-            for (; k != stop; k += inc) {
-                if (pv[k] == f) {
-                    res = k;
-                    break;
-                }
-            }
-        }
-        break;
     case JS_CLASS_FLOAT64_ARRAY:
-        if (is_bigint)
-            break;
-        if (isnan(d)) {
-            const double *pv = p->u.array.u.double_ptr;
-            /* special case: indexOf returns -1, includes finds NaN */
-            if (special != special_includes)
-                goto done;
-            for (; k != stop; k += inc) {
-                if (isnan(pv[k])) {
-                    res = k;
-                    break;
-                }
-            }
-        } else {
-            const double *pv = p->u.array.u.double_ptr;
-            for (; k != stop; k += inc) {
-                if (pv[k] == d) {
-                    res = k;
-                    break;
-                }
+        for (; k != stop; k += inc) {
+            JSValue item = p->class_id == JS_CLASS_FLOAT16_ARRAY ?
+                fx_decode(p->u.array.u.fp16_ptr[k], 5, 10) :
+                p->class_id == JS_CLASS_FLOAT32_ARRAY ?
+                fx_decode(p->u.array.u.uint32_ptr[k], 8, 23) :
+                fx_decode(p->u.array.u.uint64_ptr[k], 11, 52);
+            if (!fx_compare(item, argv[0]) ||
+                (special == special_includes && JS_VALUE_IS_NAN(item) && JS_VALUE_IS_NAN(argv[0]))) {
+                res = k;
+                break;
             }
         }
         break;
@@ -63024,30 +62013,17 @@ static JSValue js_dataview_getValue(JSContext *ctx,
             v = get_u16(ptr);
             if (is_swap)
                 v = bswap16(v);
-            return js_float64(fromfp16(v));
+            return fx_decode(v, 5, 10);
         }
     case JS_CLASS_FLOAT32_ARRAY:
         {
-            union {
-                float f;
-                uint32_t i;
-            } u;
             v = get_u32(ptr);
-            if (is_swap)
-                v = bswap32(v);
-            u.i = v;
-            return js_float64(u.f);
+            return fx_decode(is_swap ? bswap32(v) : v, 8, 23);
         }
     case JS_CLASS_FLOAT64_ARRAY:
         {
-            union {
-                double f;
-                uint64_t i;
-            } u;
-            u.i = get_u64(ptr);
-            if (is_swap)
-                u.i = bswap64(u.i);
-            return js_float64(u.f);
+            uint64_t bits = get_u64(ptr);
+            return fx_decode(is_swap ? bswap64(bits) : bits, 11, 52);
         }
     default:
         abort();
@@ -63088,23 +62064,13 @@ static JSValue js_dataview_setValue(JSContext *ctx,
         if (JS_ToBigInt64(ctx, (int64_t *)&v64, val))
             return JS_EXCEPTION;
     } else {
-        double d;
-        if (JS_ToFloat64(ctx, &d, val))
+        JSValue num = JS_ToNumber(ctx, val);
+        if (JS_IsException(num))
             return JS_EXCEPTION;
-        if (class_id == JS_CLASS_FLOAT16_ARRAY) {
-            v = tofp16(d);
-        } else if (class_id == JS_CLASS_FLOAT32_ARRAY) {
-            union {
-                float f;
-                uint32_t i;
-            } u;
-            u.f = d;
-            v = u.i;
-        } else {
-            JSFloat64Union u;
-            u.d = d;
-            v64 = u.u64;
-        }
+        if (class_id == JS_CLASS_FLOAT64_ARRAY)
+            v64 = fx_encode(num, 11, 52);
+        else
+            v = class_id == JS_CLASS_FLOAT16_ARRAY ? fx_encode(num, 5, 10) : fx_encode(num, 8, 23);
     }
     littleEndian = argc > 2 && JS_ToBool(ctx, argv[2]);
     is_swap = littleEndian ^ !is_be();
@@ -63742,15 +62708,17 @@ int JS_AddIntrinsicTypedArrays(JSContext *ctx)
         return -1;
     JS_FreeValue(ctx, obj);
 
-    obj = JS_NewCConstructor(ctx, JS_CLASS_SHARED_ARRAY_BUFFER, "SharedArrayBuffer",
-                             js_shared_array_buffer_constructor, 1, JS_CFUNC_constructor, 0,
-                             JS_UNDEFINED,
-                             js_shared_array_buffer_funcs, countof(js_shared_array_buffer_funcs),
-                             js_shared_array_buffer_proto_funcs, countof(js_shared_array_buffer_proto_funcs),
-                             0);
-    if (JS_IsException(obj))
-        return -1;
-    JS_FreeValue(ctx, obj);
+    if (ctx->rt->allow_host) {
+        obj = JS_NewCConstructor(ctx, JS_CLASS_SHARED_ARRAY_BUFFER, "SharedArrayBuffer",
+                                 js_shared_array_buffer_constructor, 1, JS_CFUNC_constructor, 0,
+                                 JS_UNDEFINED,
+                                 js_shared_array_buffer_funcs, countof(js_shared_array_buffer_funcs),
+                                 js_shared_array_buffer_proto_funcs, countof(js_shared_array_buffer_proto_funcs),
+                                 0);
+        if (JS_IsException(obj))
+            return -1;
+        JS_FreeValue(ctx, obj);
+    }
 
     typed_array_base_func =
         JS_NewCConstructor(ctx, -1, "TypedArray",
@@ -63818,7 +62786,7 @@ int JS_AddIntrinsicTypedArrays(JSContext *ctx)
 
     /* Atomics */
 #ifdef CONFIG_ATOMICS
-    if (JS_AddIntrinsicAtomics(ctx))
+    if (ctx->rt->allow_host && JS_AddIntrinsicAtomics(ctx))
         return -1;
 #endif
     return 0;
@@ -63826,9 +62794,10 @@ int JS_AddIntrinsicTypedArrays(JSContext *ctx)
 
 /* Performance */
 
-static double ns_to_ms(int64_t ns)
+static JSValue ns_to_ms(int64_t ns)
 {
-    return (double)(ns / 1000000) + (double)(ns % 1000000) / 1e6;
+    return fx_add(js_int64(ns / 1000000),
+                  fx_div(js_int64(ns % 1000000), js_int32(1000000)), false);
 }
 
 static JSValue js_perf_now(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
@@ -63837,7 +62806,7 @@ static JSValue js_perf_now(JSContext *ctx, JSValueConst this_val, int argc, JSVa
 
     // unsigned arithmetic because the embedder's clock may wrap around
     ns = (uint64_t)js_monotonic_ns(ctx->rt) - (uint64_t)ctx->monotonic_origin;
-    return js_float64(ns_to_ms((int64_t)ns));
+    return ns_to_ms((int64_t)ns);
 }
 
 static const JSCFunctionListEntry js_perf_proto_funcs[] = {
@@ -63847,13 +62816,14 @@ static const JSCFunctionListEntry js_perf_proto_funcs[] = {
 int JS_AddPerformance(JSContext *ctx)
 {
     // timeOrigin is wall clock time, now() is relative to it but monotonic
-    ctx->monotonic_origin = js_monotonic_ns(ctx->rt);
-    double time_origin = ns_to_ms(js_realtime_ns(ctx->rt));
+    bool relative = ctx->rt->allow_host || ctx->rt->monotonic_clock;
+    ctx->monotonic_origin = relative ? js_monotonic_ns(ctx->rt) : 0;
+    JSValue time_origin = relative || ctx->rt->realtime_clock ? ns_to_ms(js_realtime_ns(ctx->rt)) : js_int32(0);
 
     JSValue performance = JS_NewObject(ctx);
     JS_SetPropertyFunctionList(ctx, performance, js_perf_proto_funcs, countof(js_perf_proto_funcs));
     JS_DefinePropertyValueStr(ctx, performance, "timeOrigin",
-                           js_float64(time_origin),
+                           time_origin,
                            JS_PROP_ENUMERABLE);
     JS_DefinePropertyValueStr(ctx, ctx->global_obj, "performance",
                            js_dup(performance),

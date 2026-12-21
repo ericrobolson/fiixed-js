@@ -47,7 +47,7 @@ all: $(QJS)
 
 amalgam: TEMP := $(shell mktemp -d)
 amalgam: $(QJS)
-	$(QJS) amalgam.js $(TEMP)/quickjs-amalgam.c
+	$(QJS) --allow-host amalgam.js $(TEMP)/quickjs-amalgam.c
 	cp quickjs.h quickjs-libc.h $(TEMP)
 	cd $(TEMP) && zip -9 quickjs-amalgam.zip quickjs-amalgam.c quickjs.h quickjs-libc.h
 	cp $(TEMP)/quickjs-amalgam.zip $(BUILD_DIR)

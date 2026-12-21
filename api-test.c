@@ -16,8 +16,10 @@ static JSRuntime *new_runtime(void)
 {
     JSRuntime *rt = JS_NewRuntime();
 
-    if (rt)
+    if (rt) {
+        JS_SetHostAccess(rt, true);
         JS_SetDumpFlags(rt, JS_ABORT_ON_LEAKS);
+    }
     return rt;
 }
 
@@ -3042,18 +3044,18 @@ static void random_bytes(void)
     JSRuntime *rt;
     double d;
 
-    // the operating system is the default source
+    // Each context starts at the same seed
     {
         rt = JS_NewRuntime3(NULL);
         assert(rt);
         ctx1 = JS_NewContext(rt);
         ctx2 = JS_NewContext(rt);
-        assert(math_random(ctx1) != math_random(ctx2));
+        assert(math_random(ctx1) == math_random(ctx2));
         JS_FreeContext(ctx2);
         JS_FreeContext(ctx1);
         JS_FreeRuntime(rt);
     }
-    // the embedder's callback replaces it; the same bytes give the same
+    // The entropy callback seeds internal hash tables. The same default seed gives the same
     // sequence in every context
     {
         memset(&state, 0, sizeof(state));
@@ -3065,9 +3067,9 @@ static void random_bytes(void)
         assert(rt);
         assert(1 == state.calls);
         ctx1 = JS_NewContext(rt);
-        assert(2 == state.calls);
+        assert(1 == state.calls);
         ctx2 = JS_NewContextRaw(rt);
-        assert(3 == state.calls);
+        assert(1 == state.calls);
         JS_FreeContext(ctx2);
         ctx2 = JS_NewContext(rt);
         d = math_random(ctx1);
@@ -3085,21 +3087,14 @@ static void random_bytes(void)
         assert(!rt);
         assert(1 == state.calls);
     }
-    // and no context
+    // Context seeds are independent of hash table entropy.
     {
         memset(&state, 0, sizeof(state));
         state.fail_at = 2;
         rt = JS_NewRuntime3(&options);
         assert(rt);
-        JS_SetDumpFlags(rt, JS_ABORT_ON_LEAKS);
         ctx1 = JS_NewContext(rt);
-        assert(!ctx1);
-        assert(2 == state.calls);
-        state.fail_at = 3;
-        ctx1 = JS_NewContextRaw(rt);
-        assert(!ctx1);
-        ctx1 = JS_NewContext(rt);
-        assert(ctx1);
+        assert(ctx1 && state.calls == 1);
         JS_FreeContext(ctx1);
         JS_FreeRuntime(rt);
     }

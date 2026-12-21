@@ -290,6 +290,8 @@ endmacro()
 
 set(qjs_sources
     dtoa.c
+    fixed/fixed.c
+    fixed/tables.c
     libregexp.c
     libunicode.c
     quickjs.c
@@ -606,4 +608,33 @@ if (QJS_ENABLE_INSTALL)
     install(EXPORT qjsConfig DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/qjs)
     install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DOCDIR})
     install(DIRECTORY examples DESTINATION ${CMAKE_INSTALL_DOCDIR})
+endif()
+
+option(FX_PORTABLE "Use portable two-word arithmetic" OFF)
+if(FX_PORTABLE)
+    target_compile_definitions(qjs PRIVATE FX_PORTABLE)
+    if(TARGET qjs_wasm)
+        target_compile_definitions(qjs_wasm PRIVATE FX_PORTABLE)
+    endif()
+endif()
+add_custom_target(fixed-tables COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/fixed/generate.py)
+add_custom_target(check-fixed-tables COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/fixed/generate.py --check)
+if(NOT QJS_FREERTOS AND NOT QJS_DISABLE_PARSER)
+    enable_testing()
+    add_executable(fixed-api tests/fixed-api.c)
+    target_link_libraries(fixed-api PRIVATE qjs)
+    add_test(NAME fixed-api COMMAND fixed-api)
+    add_executable(fixed-rollback examples/rollback.c)
+    target_link_libraries(fixed-rollback PRIVATE qjs)
+    add_test(NAME fixed-rollback COMMAND fixed-rollback)
+    if(EMSCRIPTEN)
+        foreach(t fixed-api fixed-rollback)
+            target_link_options(${t} PRIVATE -sSTACK_SIZE=2097152 -sALLOW_MEMORY_GROWTH)
+        endforeach()
+    elseif(NOT CMAKE_CROSSCOMPILING)
+        add_test(NAME fixed-js COMMAND qjs_exe ${CMAKE_CURRENT_SOURCE_DIR}/fixed/test.js)
+        add_test(NAME fixed-deny-host COMMAND qjs_exe -m -e "import 'qjs:os'")
+        set_tests_properties(fixed-deny-host PROPERTIES WILL_FAIL TRUE)
+        add_test(NAME fixed-allow-host COMMAND qjs_exe --allow-host -m -e "import 'qjs:os'")
+    endif()
 endif()

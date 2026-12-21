@@ -603,7 +603,9 @@ static JSRuntime *new_runtime(void)
         .version = JS_RUNTIME_OPTIONS_VERSION,
         .random_bytes = fixed_random_bytes,
     };
-    return JS_NewRuntime3(&options);
+    JSRuntime *rt = JS_NewRuntime3(&options);
+    if (rt) JS_SetHostAccess(rt, true);
+    return rt;
 }
 
 static JSValue add_helpers1(JSContext *ctx);

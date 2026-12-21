@@ -169,12 +169,9 @@ typedef uint32_t JSAtom;
    - string contents is either pure ASCII or is UTF-8 encoded.
  */
 
-/* Overridable purely for testing purposes; don't touch. */
-#ifndef JS_NAN_BOXING
-#if INTPTR_MAX < INT64_MAX
-#define JS_NAN_BOXING 1 /* Use NAN boxing for 32bit builds. */
-#endif
-#endif
+/* Q48.16 needs a full-width payload even on wasm32. */
+#undef JS_NAN_BOXING
+#define JS_NAN_BOXING 0
 
 enum {
     /* all tags with a reference count are negative */
@@ -195,8 +192,9 @@ enum {
     JS_TAG_CATCH_OFFSET = 5,
     JS_TAG_EXCEPTION   = 6,
     JS_TAG_SHORT_BIG_INT = 7,
-    JS_TAG_FLOAT64     = 8,
-    /* any larger tag is FLOAT64 if JS_NAN_BOXING */
+    JS_TAG_FIXED = 8,
+    JS_TAG_FLOAT64 = JS_TAG_FIXED, /* normalized numeric tag */
+    JS_TAG_NAN, JS_TAG_POS_INF, JS_TAG_NEG_INF, JS_TAG_NEG_ZERO,
 };
 
 #if !defined(JS_CHECK_JSVALUE)
@@ -242,83 +240,19 @@ static inline JSValue __JS_NewFloat64(double d)
     return JS_MKVAL(JS_TAG_FLOAT64, (int)d);
 }
 
-static inline bool JS_VALUE_IS_NAN(JSValue v)
+static inline bool JS_VALUE_IS_NAN(JSValueConst v)
 {
     (void)&v;
     return false;
 }
 
-#elif defined(JS_NAN_BOXING) && JS_NAN_BOXING
-
-typedef uint64_t JSValue;
-
-#define JS_VALUE_GET_TAG(v) (int)((v) >> 32)
-#define JS_VALUE_GET_INT(v) (int)(v)
-#define JS_VALUE_GET_BOOL(v) (int)(v)
-#define JS_VALUE_GET_SHORT_BIG_INT(v) (int)(v)
-#define JS_VALUE_GET_PTR(v) (void *)(intptr_t)(v)
-
-#define JS_MKVAL(tag, val) (((uint64_t)(tag) << 32) | (uint32_t)(val))
-#define JS_MKPTR(tag, ptr) (((uint64_t)(tag) << 32) | (uintptr_t)(ptr))
-
-#define JS_FLOAT64_TAG_ADDEND (0x7ff80000 - JS_TAG_FIRST + 1) /* quiet NaN encoding */
-
-static inline double JS_VALUE_GET_FLOAT64(JSValue v)
-{
-    union {
-        JSValue v;
-        double d;
-    } u;
-    u.v = v;
-    u.v += (uint64_t)JS_FLOAT64_TAG_ADDEND << 32;
-    return u.d;
-}
-
-#define JS_NAN (0x7ff8000000000000 - ((uint64_t)JS_FLOAT64_TAG_ADDEND << 32))
-
-static inline JSValue __JS_NewFloat64(double d)
-{
-    union {
-        double d;
-        uint64_t u64;
-    } u;
-    JSValue v;
-    u.d = d;
-    /* normalize NaN */
-    if ((u.u64 & 0x7fffffffffffffff) > 0x7ff0000000000000)
-        v = JS_NAN;
-    else
-        v = u.u64 - ((uint64_t)JS_FLOAT64_TAG_ADDEND << 32);
-    return v;
-}
-
-#define JS_TAG_IS_FLOAT64(tag) ((unsigned)((tag) - JS_TAG_FIRST) >= (JS_TAG_FLOAT64 - JS_TAG_FIRST))
-
-/* same as JS_VALUE_GET_TAG, but return JS_TAG_FLOAT64 with NaN boxing */
-static inline int JS_VALUE_GET_NORM_TAG(JSValue v)
-{
-    uint32_t tag;
-    tag = JS_VALUE_GET_TAG(v);
-    if (JS_TAG_IS_FLOAT64(tag))
-        return JS_TAG_FLOAT64;
-    else
-        return tag;
-}
-
-static inline bool JS_VALUE_IS_NAN(JSValue v)
-{
-    uint32_t tag;
-    tag = JS_VALUE_GET_TAG(v);
-    return tag == (JS_NAN >> 32);
-}
-
-#else /* !JS_NAN_BOXING */
+#else
 
 typedef union JSValueUnion {
     // leaving the upper 32 bits uninitialized makes GCC 14+ generate much
     // slower code on x86-64
     uint64_t uint64;
-    double float64;
+    int64_t fixed;
     void *ptr;
     int32_t short_big_int;
 } JSValueUnion;
@@ -329,11 +263,12 @@ typedef struct JSValue {
 } JSValue;
 
 #define JS_VALUE_GET_TAG(v) ((int32_t)(v).tag)
-/* same as JS_VALUE_GET_TAG, but return JS_TAG_FLOAT64 with NaN boxing */
-#define JS_VALUE_GET_NORM_TAG(v) JS_VALUE_GET_TAG(v)
+static inline int JS_VALUE_GET_NORM_TAG(JSValue v) {
+    return v.tag >= JS_TAG_FIXED ? JS_TAG_FIXED : (int)v.tag;
+}
 #define JS_VALUE_GET_INT(v) ((int)(v).u.uint64)
 #define JS_VALUE_GET_BOOL(v) ((int)(v).u.uint64)
-#define JS_VALUE_GET_FLOAT64(v) ((v).u.float64)
+JS_EXTERN double JS_VALUE_GET_FLOAT64(JSValue v);
 #define JS_VALUE_GET_SHORT_BIG_INT(v) ((int32_t)(v).u.uint64)
 #define JS_VALUE_GET_PTR(v) ((v).u.ptr)
 
@@ -356,8 +291,8 @@ static inline JSValue JS_MKVAL(int64_t tag, int32_t int32)
 static inline JSValue JS_MKNAN(void)
 {
     JSValue v;
-    v.u.float64 = NAN;
-    v.tag = JS_TAG_FLOAT64;
+    v.u.uint64 = 0;
+    v.tag = JS_TAG_NAN;
     return v;
 }
 /* provide as macros for consistency and backward compat reasons */
@@ -367,32 +302,26 @@ static inline JSValue JS_MKNAN(void)
 #else
 #define JS_MKPTR(tag, p)   (JSValue){ (JSValueUnion){ .ptr = p }, tag }
 #define JS_MKVAL(tag, val) (JSValue){ (JSValueUnion){ .uint64 = (uint32_t)(val) }, tag }
-#define JS_NAN             (JSValue){ (JSValueUnion){ .float64 = NAN }, JS_TAG_FLOAT64 }
+#define JS_NAN JS_MKVAL(JS_TAG_NAN, 0)
 #endif
 
-#define JS_TAG_IS_FLOAT64(tag) ((unsigned)(tag) == JS_TAG_FLOAT64)
+#define JS_TAG_IS_FLOAT64(tag) ((unsigned)(tag) - JS_TAG_FIXED <= JS_TAG_NEG_ZERO - JS_TAG_FIXED)
+JS_EXTERN JSValue __JS_NewFloat64(double d);
+static inline bool JS_VALUE_IS_NAN(JSValueConst v) { return v.tag == JS_TAG_NAN; }
+#endif /* JS_CHECK_JSVALUE */
 
-static inline JSValue __JS_NewFloat64(double d)
-{
-    JSValue v;
-    v.tag = JS_TAG_FLOAT64;
-    v.u.float64 = d;
-    return v;
-}
+/* Signed Q48.16. JS_ToFixed rejects non-finite values and maps either zero to 0. */
+JS_EXTERN JSValue JS_NewFixed(JSContext *ctx, int64_t raw);
+JS_EXTERN int JS_ToFixed(JSContext *ctx, int64_t *raw, JSValueConst value);
+JS_EXTERN void JS_SetRandomSeed(JSContext *ctx, uint64_t seed);
+JS_EXTERN uint64_t JS_GetRandomState(JSContext *ctx);
+JS_EXTERN void JS_SetRandomState(JSContext *ctx, uint64_t state);
+JS_EXTERN void JS_SetSimulationTime(JSRuntime *rt, int64_t ns);
+JS_EXTERN int64_t JS_GetSimulationTime(JSRuntime *rt);
+/* Set before creating any contexts to opt into host time and shared memory. */
+JS_EXTERN void JS_SetHostAccess(JSRuntime *rt, bool enabled);
 
-static inline bool JS_VALUE_IS_NAN(JSValue v)
-{
-    union {
-        double d;
-        uint64_t u64;
-    } u;
-    if (v.tag != JS_TAG_FLOAT64)
-        return 0;
-    u.d = v.u.float64;
-    return (u.u64 & 0x7fffffffffffffff) > 0x7ff0000000000000;
-}
 
-#endif /* !JS_NAN_BOXING */
 
 #define JS_VALUE_IS_BOTH_INT(v1, v2) ((JS_VALUE_GET_TAG(v1) | JS_VALUE_GET_TAG(v2)) == 0)
 #define JS_VALUE_IS_BOTH_FLOAT(v1, v2) (JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(v1)) && JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(v2)))
@@ -477,7 +406,7 @@ typedef struct JSMallocFunctions {
 } JSMallocFunctions;
 
 // Fills |buf| with |len| random bytes. Returns zero on success, non-zero
-// on failure. The bytes seed hash tables and Math.random(); they should
+// on failure. The bytes seed internal hash tables only. They should
 // be unpredictable unless reproducible runs are wanted.
 typedef int JSRandomBytesFunc(void *opaque, uint8_t *buf, size_t len);
 
@@ -497,9 +426,9 @@ typedef struct JSRuntimeOptions {
     void *malloc_opaque;
     JSRandomBytesFunc *random_bytes;            // NULL == OS entropy source
     void *random_opaque;
-    JSClockFunc *realtime_clock;                // ns since Unix epoch; NULL == OS clock
-    JSClockFunc *monotonic_clock;               // ns, any origin; NULL == OS clock
-    JSTimezoneOffsetFunc *timezone_offset;      // NULL == OS time zone
+    JSClockFunc *realtime_clock;                // ns since Unix epoch; NULL uses simulation time by default
+    JSClockFunc *monotonic_clock;               // ns, any origin; NULL uses simulation time by default
+    JSTimezoneOffsetFunc *timezone_offset;      // NULL uses UTC by default
     void *clock_opaque;                         // passed to the three above
     // can add new fields in ABI-compatible manner by incrementing JS_RUNTIME_OPTIONS_VERSION
 } JSRuntimeOptions;
@@ -778,7 +707,8 @@ static inline JSValue JS_NewInt64(JSContext *ctx, int64_t val)
     if (val >= INT32_MIN && val <= INT32_MAX) {
         v = JS_NewInt32(ctx, (int32_t)val);
     } else {
-        v = JS_NewFloat64(ctx, (double)val);
+        v = val < -INT64_C(140737488355328) || val > INT64_C(140737488355327) ?
+            JS_MKVAL(val < 0 ? JS_TAG_NEG_INF : JS_TAG_POS_INF, 0) : JS_NewFixed(ctx, val * INT64_C(65536));
     }
     return v;
 }
@@ -789,7 +719,7 @@ static inline JSValue JS_NewUint32(JSContext *ctx, uint32_t val)
     if (val <= INT32_MAX) {
         v = JS_NewInt32(ctx, (int32_t)val);
     } else {
-        v = JS_NewFloat64(ctx, (double)val);
+        v = JS_NewFixed(ctx, (int64_t)val * 65536);
     }
     return v;
 }
@@ -800,7 +730,8 @@ static inline JSValue JS_NewUint64(JSContext *ctx, uint64_t val)
     if (val <= INT32_MAX) {
         v = JS_NewInt32(ctx, (int32_t)val);
     } else {
-        v = JS_NewFloat64(ctx, (double)val);
+        v = val > UINT64_C(140737488355327) ? JS_MKVAL(JS_TAG_POS_INF, 0) :
+            JS_NewFixed(ctx, (int64_t)val * 65536);
     }
     return v;
 }
